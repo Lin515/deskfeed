@@ -1,8 +1,6 @@
 #include "master/master.h"
 
 #include <windows.h>
-// ShellExecuteW：「打开日志」用系统默认程序打开日志文件/目录。
-#include <shellapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -32,6 +30,7 @@
 #include "platform/log.h"
 #include "platform/paths.h"
 #include "platform/screens.h"
+#include "platform/shell_open.h"
 #include "platform/user_scope.h"
 #include "platform/win32_util.h"
 #include "widget/preferences.h"
@@ -1237,23 +1236,34 @@ void Master::widget_open_log_entry(void* context) {
 }
 
 void Master::on_widget_open_log() {
-    // 只做一次 ShellExecute：文件不存在时退回打开所在目录（隔离实例也一样）。
-    std::wstring target = log_path_;
-    DWORD const attributes = ::GetFileAttributesW(target.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES) {
-        std::wstring::size_type const slash = target.find_last_of(L"\\/");
-        if (slash != std::wstring::npos) {
-            target = target.substr(0, slash);
-        }
+    // 逐级退让（默认程序 → 系统记事本 → 所在目录）：文件的关联程序可能已经被卸载，
+    // 只试一次默认程序会变成“菜单点了没有反应”。隔离实例的路径走同一条路。
+    ShellOpenOutcome const outcome = open_log_with_fallback(log_path_);
+    auto const code = [](ShellOpenOutcome::Attempt const& attempt) {
+        return static_cast<long long>(attempt.attempted ? attempt.result : -1);
+    };
+    switch (outcome.step) {
+        case ShellOpenOutcome::Step::default_app:
+            log_line(L"log: 已用系统默认程序打开日志");
+            return;
+        case ShellOpenOutcome::Step::notepad:
+            log_format(L"log: 默认程序打不开日志（ShellExecute 返回 %lld），已用记事本打开",
+                       code(outcome.default_attempt));
+            return;
+        case ShellOpenOutcome::Step::directory:
+            if (outcome.file_existed) {
+                log_format(L"log: 默认程序与记事本都打不开日志（返回 %lld / %lld），已打开所在目录",
+                           code(outcome.default_attempt), code(outcome.notepad_attempt));
+            } else {
+                log_line(L"log: 日志文件还不存在，已打开所在目录");
+            }
+            return;
+        case ShellOpenOutcome::Step::none:
+            break;
     }
-    HINSTANCE const opened = ::ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr,
-                                             SW_SHOWNORMAL);
-    if (reinterpret_cast<INT_PTR>(opened) <= 32) {
-        log_format(L"log: 打不开日志（ShellExecute 返回 %lld）",
-                   static_cast<long long>(reinterpret_cast<INT_PTR>(opened)));
-    } else {
-        log_line(L"log: 已用系统默认程序打开日志");
-    }
+    log_format(L"log: 打不开日志（默认程序 %lld，记事本 %lld，目录 %lld）",
+               code(outcome.default_attempt), code(outcome.notepad_attempt),
+               code(outcome.directory_attempt));
 }
 
 void Master::widget_quit_entry(void* context) {

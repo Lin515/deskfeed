@@ -39,6 +39,7 @@
 #include "net/url.h"
 #include "platform/console.h"
 #include "platform/paths.h"
+#include "platform/shell_open.h"
 #include "tests/test_support.h"
 
 using namespace deskfeed;
@@ -999,6 +1000,123 @@ TEST(settings_missing_file_is_empty) {
     CHECK(settings.load(error));
     CHECK(settings.read_source().url.empty());
     CHECK_EQ(settings.read_source().poll_ms, 0LL);
+}
+
+// ---- 打开日志 --------------------------------------------------------------
+
+namespace {
+
+std::vector<std::wstring> g_shell_open_files;
+std::vector<std::wstring> g_shell_open_parameters;
+std::vector<INT_PTR> g_shell_open_answers;
+
+INT_PTR shell_open_stub(std::wstring const& file, std::wstring const& parameters) {
+    g_shell_open_files.push_back(file);
+    g_shell_open_parameters.push_back(parameters);
+    INT_PTR const value = g_shell_open_answers.empty() ? 42 : g_shell_open_answers.front();
+    if (!g_shell_open_answers.empty()) {
+        g_shell_open_answers.erase(g_shell_open_answers.begin());
+    }
+    return value;
+}
+
+void reset_shell_open_stub(std::vector<INT_PTR> answers) {
+    g_shell_open_files.clear();
+    g_shell_open_parameters.clear();
+    g_shell_open_answers = std::move(answers);
+}
+
+}  // namespace
+
+TEST(open_log_prefers_default_program) {
+    std::wstring const directory = temp_directory();
+    std::wstring const path = directory + L"\\deskfeed.log";
+    std::wstring error;
+    CHECK(write_file_bytes(path, "line\n", error));
+
+    reset_shell_open_stub({42});
+    ShellOpenOutcome const outcome = open_log_with_fallback(path, &shell_open_stub);
+    CHECK(outcome.step == ShellOpenOutcome::Step::default_app);
+    CHECK(outcome.file_existed);
+    CHECK_EQ(outcome.default_attempt.result, static_cast<INT_PTR>(42));
+    CHECK_EQ(g_shell_open_files.size(), static_cast<std::size_t>(1));
+    CHECK_EQ(g_shell_open_files.front(), path);
+    CHECK(g_shell_open_parameters.front().empty());
+    CHECK(!outcome.notepad_attempt.attempted);
+    CHECK(!outcome.directory_attempt.attempted);
+
+    delete_file(path);
+    ::RemoveDirectoryW(directory.c_str());
+}
+
+TEST(open_log_falls_back_to_notepad_when_default_handler_is_broken) {
+    // 真实的坑：`.log` 的关联程序可能已经被删掉，ShellExecute 只回一个错误码。
+    std::wstring const directory = temp_directory();
+    std::wstring const path = directory + L"\\deskfeed.log";
+    std::wstring error;
+    CHECK(write_file_bytes(path, "line\n", error));
+
+    reset_shell_open_stub({5, 42});
+    ShellOpenOutcome const outcome = open_log_with_fallback(path, &shell_open_stub);
+    CHECK(outcome.step == ShellOpenOutcome::Step::notepad);
+    CHECK_EQ(g_shell_open_files.size(), static_cast<std::size_t>(2));
+    CHECK(g_shell_open_files[1].find(L"notepad.exe") != std::wstring::npos);
+    CHECK_EQ(g_shell_open_parameters[1], L"\"" + path + L"\"");
+    CHECK_EQ(outcome.default_attempt.result, static_cast<INT_PTR>(5));
+    CHECK(!outcome.directory_attempt.attempted);
+
+    delete_file(path);
+    ::RemoveDirectoryW(directory.c_str());
+}
+
+TEST(open_log_opens_directory_when_no_program_can_open_it) {
+    std::wstring const directory = temp_directory();
+    std::wstring const path = directory + L"\\deskfeed.log";
+    std::wstring error;
+    CHECK(write_file_bytes(path, "line\n", error));
+
+    reset_shell_open_stub({5, 5, 42});
+    ShellOpenOutcome const outcome = open_log_with_fallback(path, &shell_open_stub);
+    CHECK(outcome.step == ShellOpenOutcome::Step::directory);
+    CHECK_EQ(g_shell_open_files.size(), static_cast<std::size_t>(3));
+    CHECK_EQ(g_shell_open_files[2], directory);
+    CHECK(g_shell_open_parameters[2].empty());
+    CHECK_EQ(outcome.directory_attempt.result, static_cast<INT_PTR>(42));
+
+    delete_file(path);
+    ::RemoveDirectoryW(directory.c_str());
+}
+
+TEST(open_log_skips_programs_when_log_does_not_exist) {
+    std::wstring const directory = temp_directory();
+    std::wstring const path = directory + L"\\deskfeed.log";
+
+    // 日志还没建立：按既定口径直接打开所在目录，不去试默认程序与记事本。
+    reset_shell_open_stub({42});
+    ShellOpenOutcome const outcome = open_log_with_fallback(path, &shell_open_stub);
+    CHECK(!outcome.file_existed);
+    CHECK(outcome.step == ShellOpenOutcome::Step::directory);
+    CHECK_EQ(g_shell_open_files.size(), static_cast<std::size_t>(1));
+    CHECK_EQ(g_shell_open_files.front(), directory);
+    CHECK(!outcome.default_attempt.attempted);
+    CHECK(!outcome.notepad_attempt.attempted);
+}
+
+TEST(open_log_reports_failure_when_nothing_opens) {
+    std::wstring const directory = temp_directory();
+    std::wstring const path = directory + L"\\deskfeed.log";
+    std::wstring error;
+    CHECK(write_file_bytes(path, "line\n", error));
+
+    reset_shell_open_stub({5, 5, 5});
+    ShellOpenOutcome const outcome = open_log_with_fallback(path, &shell_open_stub);
+    CHECK(outcome.step == ShellOpenOutcome::Step::none);
+    CHECK_EQ(outcome.default_attempt.result, static_cast<INT_PTR>(5));
+    CHECK_EQ(outcome.notepad_attempt.result, static_cast<INT_PTR>(5));
+    CHECK_EQ(outcome.directory_attempt.result, static_cast<INT_PTR>(5));
+
+    delete_file(path);
+    ::RemoveDirectoryW(directory.c_str());
 }
 
 // ---- 进程绑定 --------------------------------------------------------------

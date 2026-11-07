@@ -106,6 +106,7 @@ add_library(deskfeed_platform STATIC
     src/platform/log.cpp
     src/platform/paths.cpp
     src/platform/screens.cpp
+    src/platform/shell_open.cpp
     src/platform/user_scope.cpp
     src/platform/win32_util.cpp
 )

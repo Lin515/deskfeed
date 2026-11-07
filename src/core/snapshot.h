@@ -23,6 +23,12 @@ inline constexpr std::size_t kMaxLabelBytes = 256;
 inline constexpr std::size_t kMaxValueBytes = 1024;
 inline constexpr std::size_t kMaxDetailBytes = 16384;
 inline constexpr std::size_t kMaxJsonDepth = 32;
+// 生产端菜单的容量边界。层级上限指“菜单根之下还能嵌几级”，所以显示上最多四级。
+inline constexpr std::size_t kMaxMenus = 4;
+inline constexpr std::size_t kMaxMenuNodes = 128;  // 含菜单根在内的全部节点
+inline constexpr std::size_t kMaxMenuChildren = 32;  // 单层子项数
+inline constexpr std::size_t kMaxMenuDepth = 3;
+inline constexpr std::size_t kMaxCommandBytes = 1024;
 inline constexpr long long kMaxSafeInteger = 9007199254740991LL;  // 2^53 - 1
 
 enum class ItemState { Ok, Warn, Error };
@@ -38,9 +44,29 @@ struct SnapshotItem {
     std::string detail;
 };
 
+// 菜单树上的一个节点。**分组与叶子是两种形状**：带 children 的是分组（不能被点击，也不显示 √），
+// 带 command 的是叶子（点中就把 command 原样送回生产端）。两者互斥，由 snapshot_validate 强制。
+struct MenuNode {
+    std::string id;
+    std::string label;
+    std::string command;               // 叶子：非空；分组：空
+    bool checked = false;              // 只在叶子上有意义
+    bool enabled = true;               // false 时置灰、不可点击（分组置灰则整棵子菜单不可达）
+    std::vector<MenuNode> children;    // 分组：非空；叶子：空
+};
+
+// 一棵生产端菜单：消费端菜单里的一个顶层子菜单，标题与内容都由生产端给。
+struct Menu {
+    std::string id;
+    std::string label;
+    std::vector<MenuNode> children;
+};
+
 struct Snapshot {
     long long version = 0;
     std::vector<SnapshotItem> items;
+    // 生产端菜单（docs/protocol.md 的“生产端菜单”）。空表与“没有这个字段”等价：都表示没有菜单。
+    std::vector<Menu> menus;
     bool has_expires_at = false;
     long long expires_at_ms = 0;  // Unix 毫秒
 
@@ -70,6 +96,8 @@ enum class ValidationKind {
     Blank,          // label 与 value 同时为空白
     SingleLine,     // label / value 含换行
     Expiry,         // expiresAtMs 不是非负安全整数
+    MenuShape,      // 菜单节点形状不对：children 与 command 必须二选一，分组不能带 checked
+    MenuLimit,      // 菜单的根数、节点总数、单层子项数或层级深度越界
 };
 
 struct ValidationResult {

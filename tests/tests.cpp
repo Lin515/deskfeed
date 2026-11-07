@@ -83,6 +83,11 @@ std::string body_with(std::string const& items, std::string const& extra = std::
     return "{\"version\":1,\"items\":" + items + extra + "}";
 }
 
+// 一份带菜单的快照正文：读数留空，菜单原样拼接。
+std::string body_with_menus(std::string const& menus) {
+    return "{\"version\":1,\"items\":[],\"menus\":" + menus + "}";
+}
+
 Snapshot must_accept(std::string const& body) {
     Snapshot snapshot;
     ValidationResult const result = snapshot_validate(body, snapshot);
@@ -373,6 +378,178 @@ TEST(snapshot_expiry_field) {
 }
 
 // ---- 健康 / 到期状态机 ------------------------------------------------------
+
+TEST(snapshot_accepts_menus) {
+    Snapshot const snapshot = must_accept(body_with_menus(
+        "[{\"id\":\"gpt\",\"label\":\"切换 GPT 账号\",\"children\":["
+        "{\"id\":\"a1\",\"label\":\"主号\",\"command\":\"Switch GPT acc_1\",\"checked\":true},"
+        "{\"id\":\"a2\",\"label\":\"备用号\",\"command\":\"Switch GPT acc_2\"},"
+        "{\"id\":\"more\",\"label\":\"更多\",\"enabled\":false,\"children\":["
+        "{\"id\":\"a3\",\"label\":\"小号\",\"command\":\"Switch GPT acc_3\"}]}]}]"));
+    CHECK_EQ(snapshot.menus.size(), 1u);
+    Menu const& menu = snapshot.menus[0];
+    CHECK(menu.id == "gpt");
+    CHECK(menu.label == "切换 GPT 账号");
+    CHECK_EQ(menu.children.size(), 3u);
+    // 叶子：指令原样保留，√ 照收到的样子记。
+    CHECK(menu.children[0].command == "Switch GPT acc_1");
+    CHECK(menu.children[0].checked);
+    CHECK(!menu.children[1].checked);
+    CHECK(menu.children[1].enabled);
+    // 分组：没有指令、有子项，enabled 可以是 false。
+    CHECK(menu.children[2].command.empty());
+    CHECK(!menu.children[2].enabled);
+    CHECK_EQ(menu.children[2].children.size(), 1u);
+
+    // 没有 menus 字段的快照照旧合法；空的 menus 数组与"没有这个字段"等价。
+    CHECK(must_accept(body_with("[]")).menus.empty());
+    CHECK(must_accept(body_with_menus("[]")).menus.empty());
+    // 未知字段在各层仍被忽略（菜单也不破例）。
+    CHECK_EQ(must_accept(body_with_menus(
+                 "[{\"id\":\"m\",\"label\":\"L\",\"whatever\":1,\"children\":["
+                 "{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\",\"future\":true}]}]"))
+                 .menus.size(),
+             1u);
+}
+
+TEST(snapshot_menu_shape_rules) {
+    // 分组与叶子必须二选一。
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"m\",\"label\":\"L\",\"children\":[{\"id\":\"n\",\"label\":\"N\"}]}]")) ==
+          ValidationKind::MenuShape);
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"m\",\"label\":\"L\",\"children\":["
+              "{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\","
+              "\"children\":[{\"id\":\"o\",\"label\":\"O\",\"command\":\"D\"}]}]}]")) ==
+          ValidationKind::MenuShape);
+    // 分组不能带 checked（带 false 也不行：分组没有"状态"这回事）。
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"m\",\"label\":\"L\",\"children\":["
+              "{\"id\":\"n\",\"label\":\"N\",\"checked\":false,"
+              "\"children\":[{\"id\":\"o\",\"label\":\"O\",\"command\":\"D\"}]}]}]")) ==
+          ValidationKind::MenuShape);
+    // 菜单根也是一棵子菜单：必须有非空 children，且不能带 command。
+    CHECK(must_reject(body_with_menus("[{\"id\":\"m\",\"label\":\"L\"}]")) == ValidationKind::MenuShape);
+    CHECK(must_reject(body_with_menus("[{\"id\":\"m\",\"label\":\"L\",\"children\":[]}]")) ==
+          ValidationKind::MenuShape);
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"m\",\"label\":\"L\",\"command\":\"C\","
+              "\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":\"D\"}]}]")) ==
+          ValidationKind::MenuShape);
+    // 类型层面。
+    CHECK(must_reject("{\"version\":1,\"items\":[],\"menus\":null}") == ValidationKind::MenuShape);
+    CHECK(must_reject("{\"version\":1,\"items\":[],\"menus\":{}}") == ValidationKind::MenuShape);
+    CHECK(must_reject(body_with_menus("[1]")) == ValidationKind::MenuShape);
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"m\",\"label\":\"L\",\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":1}]}]")) ==
+          ValidationKind::FieldType);
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"m\",\"label\":\"L\",\"children\":["
+              "{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\",\"checked\":null}]}]")) ==
+          ValidationKind::FieldType);
+}
+
+TEST(snapshot_menu_limits) {
+    // 根数上限。
+    {
+        std::string menus;
+        for (std::size_t index = 0; index < kMaxMenus + 1; ++index) {
+            if (!menus.empty()) menus += ",";
+            menus += "{\"id\":\"m" + std::to_string(index) + "\",\"label\":\"L\",\"children\":["
+                     "{\"id\":\"n" + std::to_string(index) + "\",\"label\":\"N\",\"command\":\"C\"}]}";
+        }
+        CHECK(must_reject(body_with_menus("[" + menus + "]")) == ValidationKind::MenuLimit);
+    }
+    // 单层子项数上限。
+    {
+        std::string children;
+        for (std::size_t index = 0; index < kMaxMenuChildren + 1; ++index) {
+            if (!children.empty()) children += ",";
+            children += "{\"id\":\"n" + std::to_string(index) + "\",\"label\":\"N\",\"command\":\"C\"}";
+        }
+        CHECK(must_reject(body_with_menus(
+                  "[{\"id\":\"m\",\"label\":\"L\",\"children\":[" + children + "]}]")) ==
+              ValidationKind::MenuLimit);
+    }
+    // 层级深度：菜单根之下最多 kMaxMenuDepth 级。
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"m\",\"label\":\"L\",\"children\":["
+              "{\"id\":\"d1\",\"label\":\"1\",\"children\":["
+              "{\"id\":\"d2\",\"label\":\"2\",\"children\":["
+              "{\"id\":\"d3\",\"label\":\"3\",\"children\":["
+              "{\"id\":\"d4\",\"label\":\"4\",\"command\":\"C\"}]}]}]}]}]")) == ValidationKind::MenuLimit);
+    // 节点总数上限：菜单根也计入，所以 4 棵 × 每棵 32 个子项（共 132 个）越界，
+    // 4 棵 × 每棵 31 个（共 128 个）正好是上限。
+    {
+        auto menus_with = [](std::size_t children_per_menu) {
+            std::string menus;
+            for (std::size_t menu_index = 0; menu_index < kMaxMenus; ++menu_index) {
+                std::string children;
+                for (std::size_t index = 0; index < children_per_menu; ++index) {
+                    if (!children.empty()) children += ",";
+                    children += "{\"id\":\"n" + std::to_string(menu_index) + "_" +
+                                std::to_string(index) + "\",\"label\":\"N\",\"command\":\"C\"}";
+                }
+                if (!menus.empty()) menus += ",";
+                menus += "{\"id\":\"m" + std::to_string(menu_index) + "\",\"label\":\"L\",\"children\":[" +
+                         children + "]}";
+            }
+            return "[" + menus + "]";
+        };
+        CHECK(must_reject(body_with_menus(menus_with(kMaxMenuChildren))) == ValidationKind::MenuLimit);
+        CHECK_EQ(must_accept(body_with_menus(menus_with(kMaxMenuChildren - 1))).menus.size(), kMaxMenus);
+    }
+    // 字段上限：id / label / command。
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"" + std::string(kMaxIdBytes + 1, 'i') +
+              "\",\"label\":\"L\",\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\"}]}]")) ==
+          ValidationKind::FieldLimit);
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"m\",\"label\":\"" + std::string(kMaxLabelBytes + 1, 'l') +
+              "\",\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\"}]}]")) ==
+          ValidationKind::FieldLimit);
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"m\",\"label\":\"L\",\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":\"" +
+              std::string(kMaxCommandBytes + 1, 'c') + "\"}]}]")) == ValidationKind::FieldLimit);
+    // 上限本身是合法的。
+    CHECK_EQ(must_accept(body_with_menus(
+                 "[{\"id\":\"" + std::string(kMaxIdBytes, 'i') + "\",\"label\":\"" +
+                 std::string(kMaxLabelBytes, 'l') + "\",\"children\":[{\"id\":\"n\",\"label\":\"N\","
+                 "\"command\":\"" + std::string(kMaxCommandBytes, 'c') + "\"}]}]"))
+                 .menus.size(),
+             1u);
+}
+
+TEST(snapshot_menu_text_rules) {
+    // 标签与指令都不能是空白或空串——空白的菜单标题在界面上没有意义。
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"m\",\"label\":\"\",\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\"}]}]")) ==
+          ValidationKind::MenuShape);
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"m\",\"label\":\" \\t \",\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\"}]}]")) ==
+          ValidationKind::Blank);
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"m\",\"label\":\"L\",\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":\"  \"}]}]")) ==
+          ValidationKind::Blank);
+    // 单行判据与 items 一致：含 VF/NEL/LS 等硬换行都拒。
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"m\",\"label\":\"a\\nb\",\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\"}]}]")) ==
+          ValidationKind::SingleLine);
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"m\",\"label\":\"L\",\"children\":[{\"id\":\"n\",\"label\":\"a\\u2028b\",\"command\":\"C\"}]}]")) ==
+          ValidationKind::SingleLine);
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"m\",\"label\":\"L\",\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":\"a\\u2029b\"}]}]")) ==
+          ValidationKind::SingleLine);
+    // id 跨层唯一：菜单根与节点共用一个命名空间。
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"dup\",\"label\":\"L\",\"children\":[{\"id\":\"dup\",\"label\":\"N\",\"command\":\"C\"}]}]")) ==
+          ValidationKind::DuplicateId);
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"m1\",\"label\":\"L\",\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\"}]},"
+              "{\"id\":\"m2\",\"label\":\"L\",\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\"}]}]")) ==
+          ValidationKind::DuplicateId);
+}
 
 TEST(health_waiting_then_error) {
     HealthState health;

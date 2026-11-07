@@ -35,7 +35,9 @@
 1. **协议是冻结的**：任何字段、容量边界、校验与失效规则的改动都要同时更新
    `docs/protocol.md`、`schema/snapshot-v1.schema.json` 与 `src/core/snapshot.h`（容量常量只有这一处）。
 2. **公开工程里不得出现私有生产端的名称、凭据、来源语义或领域字段**。桌面端只认协议里的
-   `id` / `label` / `value` / `state` / `detail` / `expiresAtMs`。
+   `id` / `label` / `value` / `state` / `detail` / `expiresAtMs`，以及生产端菜单那一支的
+   `menus` / `children` / `command` / `checked` / `enabled`——菜单的内容、含义与指令文本全部由生产端
+   定义，本仓库不解释、不判断、不写死任何具体措辞。
 3. **PID、进程句柄、绑定代次与缓存内容一律不落盘**；设置文件里只放数据源 URL、调度配置，
    以及明确授权的界面偏好（悬浮窗位置/展开/置顶/隐藏、任务栏组件开关）。
 4. **任何打印出去的地址都必须先脱敏**（`url_redact`）：去掉 userinfo、查询串与片段。

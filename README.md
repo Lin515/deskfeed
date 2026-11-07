@@ -56,6 +56,28 @@ deskfeed.exe --url "https://example.com/snapshot"
 `expiresAtMs` 可选，是**绝对** Unix 毫秒时刻（不是相对时长）；省略时只按通信与校验的健康状态
 判断失效。字段、容量边界与失效规则见 [docs/protocol.md](<docs/protocol.md>)。
 
+### 生产端菜单
+
+生产端可以在同一份快照里带一棵或多棵菜单（`menus`），显示在悬浮窗与任务栏读数的右键菜单里。
+DeskFeed **不认识菜单的含义**：它只把生产端给的标题、层级、√ 状态画出来；用户点中某一项时，把
+那一项自带的指令原样 POST 回同一个数据源地址，由生产端自己解释。
+
+```json
+"menus": [
+  {"id": "gpt", "label": "切换 GPT 账号", "children": [
+    {"id": "a1", "label": "主号", "command": "Switch GPT acc_7f3a", "checked": true},
+    {"id": "a2", "label": "备用号", "command": "Switch GPT acc_91c2"}
+  ]}
+]
+```
+
+- 带 `children` 的是分组（再下一级子菜单，本身点不了），带 `command` 的是可点的叶子；叶子上的
+  `checked` 就是那个 √，`enabled: false` 会置灰。
+- 所有菜单内容的含义都由生产端定义，DeskFeed 不解释、不判断"点了有没有用"。
+- 取数失败或快照过期时**菜单保留且仍可点**，方便在读数坏掉时动手；读数照旧全部染红。
+- 点击后 DeskFeed 立刻补取一次数，所以 √ 会在几秒内反映生产端处理后的状态。
+- 规则见 [docs/protocol.md](<docs/protocol.md>) 的「生产端菜单」与「指令回传」。
+
 查看运行状态、正常退出：
 
 ```
@@ -94,8 +116,9 @@ deskfeed-check.exe --url "https://example.com/snapshot" --report json
 - **默认启动就会建立两个显示面**：桌面悬浮窗，以及任务栏组件。`[taskbar] component` 默认为
   `true`，主进程侧的任务栏编排因此会被武装，并按需调用 `deskfeed-inject.exe` 向当前任务栏属主
   进程装载负载。注入不是“需要额外打开”的能力，而是默认行为。
-- **通知区域（系统托盘）里有一个 DeskFeed 图标**：右键弹出的是与悬浮窗**同一份**菜单（刷新、
-  置顶、详细/精简、任务栏组件、托盘屏幕、隐藏/显示、退出）；左键双击把悬浮窗叫出来，已经显示
+- **通知区域（系统托盘）里有一个 DeskFeed 图标**：右键弹出的是与悬浮窗**同一份**菜单——刷新、
+  显示/隐藏悬浮窗、置顶、切换至详细/精简、任务栏组件、托盘屏幕，接着是生产端菜单（没有生产端菜单
+  时这一组连同分隔线都不出现），最后是打开日志与退出；左键双击把悬浮窗叫出来，已经显示
   时把它抬到最前并尝试取得前台焦点，左键单击不触发任何动作。图标由悬浮窗窗口自己挂载，不新增
   线程或消息循环；`--hidden` 本次运行不挂图标。
 - **任务栏托盘读数块可以同时显示在多块屏幕上**。托盘读数块或悬浮窗的右键菜单里有「托盘屏幕」勾选；
@@ -120,13 +143,13 @@ deskfeed-check.exe --url "https://example.com/snapshot" --report json
 
 | 文档 | 内容 |
 | --- | --- |
-| [docs/protocol.md](<docs/protocol.md>) | 快照协议 v1：字段、容量边界、严格校验、完整替换、失效与到期 |
+| [docs/protocol.md](<docs/protocol.md>) | 快照协议 v1：字段（含生产端菜单）、容量边界、严格校验、完整替换、失效与到期、指令回传 |
 | [docs/lifecycle.md](<docs/lifecycle.md>) | 命令行、单实例、控制通道、配置事务、绑定与代次、退出码、`--inspect` |
-| [docs/http.md](<docs/http.md>) | 取数规则：墙钟预算、有界重定向、200 才接纳、正文上限、错误分类 |
+| [docs/http.md](<docs/http.md>) | 取数规则：墙钟预算、有界重定向、200 才接纳、正文上限、错误分类，以及指令回传的 POST 规则 |
 | [docs/configuration.md](<docs/configuration.md>) | 设置文件、键与默认值、脱敏策略、隔离开关 |
 | [docs/testing.md](<docs/testing.md>) | 构建与测试、离线检查器、**安全验收流程**与检查点证据 |
 | [docs/building.md](<docs/building.md>) | 工具链要求、构建命令、产物与交付边界 |
-| [docs/architecture.md](<docs/architecture.md>) | 四条 seam、模块划分、阶段路线 |
+| [docs/architecture.md](<docs/architecture.md>) | 五条 seam、模块划分、阶段路线 |
 | [docs/taskbar-injection.md](<docs/taskbar-injection.md>) | 任务栏真嵌入与显示邮箱：实现状态、硬性安全约束、已知风险 |
 | [docs/native-safety.md](<docs/native-safety.md>) | 原生侧安全：收尾门禁、进程守卫、`DeskFeedStop` 返回值、已接受的残余窗口 |
 | [schema/snapshot-v1.schema.json](<schema/snapshot-v1.schema.json>) | 机器可读的协议约束 |

@@ -2,10 +2,87 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://deskfeed.invalid/schema/snapshot-v1.schema.json",
   "title": "DeskFeed snapshot v1",
-  "description": "DeskFeed 只消费一个端点返回的完整快照。未知字段在各层都被忽略；已知字段非法、必填缺失、版本不支持、id 重复或超出容量边界时整份拒绝，不做部分接纳。Schema 只能表达字段类型、state 枚举、条目数与 expiresAtMs 的数值范围；UTF-8 字节上限（id 128 / label 256 / value 1024 / detail 16384）、正文 1 MiB、JSON 嵌套深度 32、id 唯一、重复成员拒绝、BOM 与完整替换/失效/到期状态机见 docs/protocol.md 与 deskfeed-check。",
+  "description": "DeskFeed 只跟一个端点打交道：GET 取回一份完整快照，POST 把用户点中的菜单指令送回。未知字段在各层都被忽略；已知字段非法、必填缺失、版本不支持、id 重复或超出容量边界时整份拒绝，不做部分接纳。Schema 只能表达字段类型、state 枚举、条目数、menus 的结构与 expiresAtMs 的数值范围；UTF-8 字节上限（id 128 / label 256 / value 1024 / detail 16384 / command 1024）、正文 1 MiB、JSON 嵌套深度 32、id 唯一、菜单层级深度 3 与节点总数 128、菜单节点 id 跨层唯一、重复成员拒绝、BOM 与完整替换/失效/到期状态机见 docs/protocol.md 与 deskfeed-check。",
   "type": "object",
   "required": ["version", "items"],
   "additionalProperties": true,
+  "$defs": {
+    "menu": {
+      "description": "一棵生产端菜单（消费端菜单里的一个顶层子菜单）。层级深度（根之下最多再嵌 3 级）与全部节点总数（128）无法在 Schema 里表达。",
+      "type": "object",
+      "required": ["id", "label", "children"],
+      "additionalProperties": true,
+      "properties": {
+        "id": {
+          "description": "非空字符串，UTF-8 解码后不超过 128 字节；在同一份快照的所有菜单节点里唯一。",
+          "type": "string",
+          "minLength": 1
+        },
+        "label": {
+          "description": "菜单标题：非空、不能全为空白，UTF-8 解码后不超过 256 字节，单行。",
+          "type": "string",
+          "minLength": 1
+        },
+        "children": {
+          "description": "必填且非空；数组顺序即显示顺序，最多 32 项。",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": { "$ref": "#/$defs/menuNode" }
+        }
+      }
+    },
+    "menuNode": {
+      "description": "菜单节点：带 children 的是分组（不可点击、不显示 √），带 command 的是叶子，两者必须二选一。",
+      "type": "object",
+      "required": ["id", "label"],
+      "additionalProperties": true,
+      "properties": {
+        "id": {
+          "description": "非空字符串，UTF-8 解码后不超过 128 字节；在同一份快照的所有菜单节点里唯一。",
+          "type": "string",
+          "minLength": 1
+        },
+        "label": {
+          "description": "非空、不能全为空白，UTF-8 解码后不超过 256 字节，单行。",
+          "type": "string",
+          "minLength": 1
+        },
+        "command": {
+          "description": "叶子的指令：非空、不能全为空白，UTF-8 解码后不超过 1024 字节。点中叶子时原样 POST 回生产端。",
+          "type": "string",
+          "minLength": 1
+        },
+        "checked": {
+          "description": "可选布尔值，只允许出现在叶子上；true 时在菜单项旁显示 √。省略即 false。",
+          "type": "boolean"
+        },
+        "enabled": {
+          "description": "可选布尔值，叶子与分组都可以带；false 时置灰、不可点击。省略即 true。",
+          "type": "boolean"
+        },
+        "children": {
+          "description": "非空，最多 32 项。",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": { "$ref": "#/$defs/menuNode" }
+        }
+      },
+      "oneOf": [
+        {
+          "description": "分组：必须带 children，且不能带 command 或 checked。",
+          "required": ["children"],
+          "not": { "anyOf": [{ "required": ["command"] }, { "required": ["checked"] }] }
+        },
+        {
+          "description": "叶子：必须带 command，不能带 children。",
+          "required": ["command"],
+          "not": { "required": ["children"] }
+        }
+      ]
+    }
+  },
   "properties": {
     "version": {
       "description": "必须等于数值 1。按数值判断：1、1.0、1e0 都是同一个数值；字符串或布尔值不是数字，拒绝。",
@@ -51,6 +128,12 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 9007199254740991
+    },
+    "menus": {
+      "description": "可选，最多 4 棵。省略或空数组都表示没有菜单。",
+      "type": "array",
+      "maxItems": 4,
+      "items": { "$ref": "#/$defs/menu" }
     }
   }
 }

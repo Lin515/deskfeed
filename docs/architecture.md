@@ -21,16 +21,20 @@ DeskFeed 只有一个取数与状态决策的地方：主进程 `deskfeed.exe`�
 - 没有显示邮箱就不武装编排层：邮箱建不起来时一次注入动作都不会发（不“盲装”负载）。
 - 自测与验收必须用隔离实例（`--scope` 等），见 [testing.md](testing.md) 的安全验收流程。
 
-## 四条 seam
+## 五条 seam
 
 | seam | 方向 | 定义处 |
 | --- | --- | --- |
 | 生产者 → 快照 | HTTP 200 + JSON 正文 | `src/core/snapshot.*`、`src/core/json.*` |
 | 快照 → 显示模型 | 校验后的快照 + 现在时刻 | `src/core/health.*`（`HealthState::view()`） |
+| 菜单指令 → 生产端 | POST + JSON 正文，打到同一个地址 | `src/net/http_client.*`（POST 通道）、`src/master/*` |
 | 命令 → 运行配置 | 原始命令行参数 | `src/ipc/command.*`、`src/ipc/settings.*`、`src/ipc/*` |
 | 主进程 → 显示邮箱 | 最新完整显示帧 | `src/display/frame.*`（线格式）、`src/display/mailbox.*`（共享内存 + 事件）；主进程是唯一生产者，任务栏负载 DLL 只读最新一帧 |
 
-四条 seam 都已经落地：主进程发布显示帧、隔离验收通道 `--frame-mailbox` 可用，任务栏负载
+第三条 seam（菜单指令）是一条**写**通道：消费端不认识指令，生产端不解释显示。它只在用户点中菜单
+叶子时使用，规则在 [http.md](http.md) 的「指令回传」与 [protocol.md](protocol.md) 的同一节。
+
+四条原有 seam 都已经落地：主进程发布显示帧、隔离验收通道 `--frame-mailbox` 可用，任务栏负载
 （生产 `deskfeed-payload.dll` + 同源自测 `deskfeed-payload-test.dll`）与注入/探针工具都已实现并有
 离线用例。**真机那条路**（真 `explorer.exe` 接受、真 XAML 走查、`--cores 1/2/3` 矩阵）**尚未验收**，
 注入必须按 [native-safety.md](native-safety.md) 的纪律逐轮做。
@@ -47,7 +51,7 @@ DeskFeed 只有一个取数与状态决策的地方：主进程 `deskfeed.exe`�
 | `src/master/` | `deskfeed` | 单实例生命周期、命令事务、取数调度、到期定时器、消息循环、显示面接线（悬浮窗 + 显示邮箱 + 任务栏编排）、把显示模型发布出去。 |
 | `src/payload/` | `deskfeed_payload`、`deskfeed_payload_test` | 注入 `explorer.exe` 的任务栏负载：只读最新显示帧、渲染进任务栏 XAML 树、带可证明的拆除门禁与进程守卫（见 [native-safety.md](native-safety.md)）。两个产物同源，只差 `DESKFEED_DLL_TEST_API`。 |
 | `src/inject/`、`src/probe/` | `deskfeed_inject_support`、`deskfeed-inject`、`deskfeed-probe` | 注入/卸载工具与自测宿主（探针自带 Win32 窗口与系统 XAML 岛，**绝不注入 explorer**）。 |
-| `src/widget/` | `deskfeed_widget` | 桌面悬浮窗（窗口、主题、文本度量、界面偏好、全屏判定）与通知区域图标；托盘右键复用窗口菜单。 |
+| `src/widget/` | `deskfeed_widget` | 桌面悬浮窗（窗口、主题、文本度量、界面偏好、全屏判定）与通知区域图标；托盘右键复用窗口菜单，菜单里除内置项外还有生产端菜单（每次弹出前按最新显示帧重建）。 |
 | `src/tools/check/` | `deskfeed-check` | 离线协议检查器与 HTTP 量具。 |
 | `tests/` | `deskfeed-tests` 等 | 离线用例（见 [testing.md](testing.md)）。 |
 
@@ -66,6 +70,7 @@ DeskFeed 只有一个取数与状态决策的地方：主进程 `deskfeed.exe`�
 | Phase 1 | 协议与严格校验、健康/到期状态机、单主进程与命令事务、绑定与代次、取数规则（含整次墙钟取消）、离线检查器与用例、公开文档/Schema/示例 | 已完成 | 离线用例 |
 | Phase 2 | 显示邮箱（主进程发布“最新完整帧”，`--frame-mailbox` 隔离验收通道）、负载 DLL（生产 + 同源自测）、注入/卸载工具、自测宿主、进程守卫与收尾门禁、两侧成品 DLL 审计 | 已完成 | 离线与自测宿主范围已验证；**真机注入尚未验收** |
 | Phase 3 | 桌面悬浮窗：位置/展开/置顶/隐藏/全屏让位、任务栏组件开关、状态即时落盘 | 已完成 | 离线与隐藏窗口用例已验证；**未做真实桌面目视验收** |
+| Phase 4 | 生产端菜单与指令回传：快照新增 `menus`、悬浮窗与任务栏两处渲染、点击回传、内置「打开日志」项 | 实现中 | 离线用例；**真机菜单未验收** |
 
 ## 验证现状
 

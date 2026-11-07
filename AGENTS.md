@@ -71,6 +71,12 @@
    不共享 scope、临时目录、窗口类与邮箱名，可以并行（串行整轮约 54 s，`-j 8` 约 23 s）。要看单条
    用例的耗时，用 `deskfeed-tests.exe --timing`（`deskfeed-supervisor-tests.exe` 同样支持）；
    耗时构成与并行前提见 `docs/testing.md` 的“用例耗时与并行”。
+10. **任务栏交互要求主进程与 `explorer.exe` 同在中完整性**：负载在 explorer 里（中完整性），主进程
+    更高时 UIPI 会把负载发回的 `WM_COPYDATA` 拦成 `ERROR_ACCESS_DENIED`——日志是
+    `SendMessageTimeout 失败: 0x5`，表现是任务栏菜单点了没反应（托盘菜单不受影响）。碰任务栏的启动
+    会在拿互斥体之前降权重启（`src/ipc/deelevation.*`）；`--headless` / `--no-taskbar` 与“已有实例
+    在监听”的转发命令都不重启。离线用例用 `DESKFEED_TEST_NO_DEELEVATE=1`（只对 `--scope` 生效）
+    关掉它，生产实例不接受这个开关。
 
 ## 目录
 

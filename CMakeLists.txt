@@ -144,6 +144,7 @@ add_library(deskfeed_ipc STATIC
     src/ipc/binding.cpp
     src/ipc/command.cpp
     src/ipc/control_channel.cpp
+    src/ipc/deelevation.cpp
     src/ipc/settings.cpp
 )
 target_link_libraries(deskfeed_ipc PUBLIC deskfeed_core deskfeed_platform deskfeed_control_wire)

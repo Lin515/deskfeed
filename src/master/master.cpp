@@ -23,6 +23,7 @@
 #include "ipc/binding.h"
 #include "ipc/command.h"
 #include "ipc/control_channel.h"
+#include "ipc/deelevation.h"
 #include "ipc/settings.h"
 #include "master/taskbar_supervisor.h"
 #include "net/http_client.h"
@@ -553,8 +554,10 @@ std::string command_body(std::string const& menu_id, std::string const& item_id,
 
 class Master {
 public:
-    Master(Command command, std::wstring scope)
-        : command_(std::move(command)), scope_(std::move(scope)) {
+    Master(Command command, std::wstring scope, std::wstring startup_notice)
+        : command_(std::move(command)),
+          scope_(std::move(scope)),
+          startup_notice_(std::move(startup_notice)) {
         no_taskbar_ = command_.no_taskbar;
         hidden_ = command_.hidden;
         // 失败注入点只在隔离实例里生效（见成员的说明）。
@@ -688,6 +691,9 @@ private:
 
     Command command_;
     std::wstring scope_;
+    // 启动阶段留给日志的说明：降权重启失败时，主进程仍以当前完整性继续跑，但要把"任务栏动作
+    // 收不到"的原因记下来（这时还没有日志文件，见 initialize_control）。
+    std::wstring startup_notice_;
     std::wstring class_name_;
     std::wstring settings_path_;
     std::wstring log_path_;
@@ -884,6 +890,21 @@ bool Master::initialize_control() {
     log_format(L"deskfeed: master starting (pid=%lu scope=%s class=%s)",
                ::GetCurrentProcessId(), scope_.empty() ? L"(production)" : scope_.c_str(),
                class_name_.c_str());
+    // 完整性决定任务栏负载能不能把动作发回来（UIPI）：中完整性 0x2000。把实际值写进日志，
+    // 下次"任务栏菜单点了没反应"时一眼就能看出是不是主进程被更高完整性的宿主拉起。
+    {
+        unsigned integrity_rid = 0;
+        if (current_integrity_rid(integrity_rid)) {
+            log_format(L"deskfeed: 进程完整性 RID = 0x%04x", integrity_rid);
+        }
+    }
+    if (!startup_notice_.empty()) {
+        log_line(startup_notice_);
+    }
+    // 只有**降权重启成功**的这次运行会带着这个继承来的标记：任务栏负载与主进程同在中完整性。
+    if (running_after_medium_relaunch()) {
+        log_line(L"deskfeed: 以中完整性运行（任务栏负载与主进程同完整性，动作可以回传）");
+    }
 
     settings_ = std::make_unique<SettingsFile>(settings_path_);
     std::wstring settings_error;
@@ -2569,6 +2590,32 @@ int master_main(std::vector<std::wstring> const& args) {
     std::wstring const class_name = default_class_name(scope);
     std::wstring const mutex_name = master_mutex_name(scope);
 
+    // 任务栏负载运行在 explorer.exe（中完整性）里。主进程比它高时（例如宿主本身是管理员），
+    // 负载发回的 WM_COPYDATA 会被 UIPI 拦成 ERROR_ACCESS_DENIED：刷新、开悬浮窗、屏幕配置与
+    // 生产端菜单指令全部到不了这里。`--headless` / `--no-taskbar` 不碰任务栏，按原样运行；
+    // **当前还没有实例在监听**时，才在拿互斥体**之前**用同一用户的中完整性令牌重启自己——先占住
+    // 互斥体会让真正的子进程只看到"已有实例"并转发命令。已有实例时这条命令只是转发，完整性与
+    // 谁在跑无关（高向中发消息本来就被允许）。
+    //
+    // 隔离实例（`--scope`）可以用 `DESKFEED_TEST_NO_DEELEVATE=1` 关掉重启：离线用例的宿主可能
+    // 本身是管理员，而用例要拿子进程句柄等它退出；生产实例（scope 为空）不允许关。
+    std::wstring startup_notice;
+    if (command.kind == CommandKind::Start || command.kind == CommandKind::Apply) {
+        bool const isolated_opt_out =
+            !scope.empty() && read_test_environment(L"DESKFEED_TEST_NO_DEELEVATE") == L"1";
+        unsigned integrity_rid = 0;
+        if (!isolated_opt_out && !running_after_medium_relaunch() &&
+            !control_window_exists(class_name) && current_integrity_rid(integrity_rid) &&
+            command_needs_medium_integrity(command, integrity_rid)) {
+            std::wstring relaunch_error;
+            if (relaunch_at_medium_integrity(relaunch_error)) {
+                return 0;
+            }
+            startup_notice = L"deskfeed: 以更高完整性运行，但没能降到中完整性（" +
+                             relaunch_error + L"）；任务栏负载将无法回传菜单动作";
+        }
+    }
+
     UserSecurity security;
     if (!security.build()) {
         // 建不出只允许当前用户的安全描述符就退回系统默认；对象名仍带用户哈希。
@@ -2628,7 +2675,7 @@ int master_main(std::vector<std::wstring> const& args) {
             return 0;
     }
 
-    Master master(command, scope);
+    Master master(command, scope, startup_notice);
     return master.run();
 }
 

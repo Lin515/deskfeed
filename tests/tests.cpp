@@ -33,6 +33,7 @@
 #include "ipc/binding.h"
 #include "ipc/command.h"
 #include "ipc/control_channel.h"
+#include "ipc/deelevation.h"
 #include "ipc/settings.h"
 #include "net/http_client.h"
 #include "net/url.h"
@@ -765,6 +766,36 @@ TEST(command_isolation_flags) {
     CHECK(command_parse({L"--no-inject"}, command, error));
     CHECK(command.no_taskbar);
     CHECK(!command.hidden);
+}
+
+TEST(command_integrity_requirement_only_for_taskbar_runs) {
+    Command command;
+    command.kind = CommandKind::Apply;
+    command.has_url = true;
+    command.url = L"http://127.0.0.1/snapshot";
+
+    // 高（0x3000）与系统（0x4000）要降到中完整性；中、低不需要。
+    CHECK(command_needs_medium_integrity(command, 0x3000u));
+    CHECK(command_needs_medium_integrity(command, 0x4000u));
+    CHECK(!command_needs_medium_integrity(command, kMediumIntegrityRid));
+    CHECK(!command_needs_medium_integrity(command, 0x1000u));
+
+    // 不碰任务栏的运行不需要降权：--headless 与 --no-inject/--no-taskbar。
+    command.headless = true;
+    CHECK(!command_interacts_with_taskbar(command));
+    CHECK(!command_needs_medium_integrity(command, 0x3000u));
+    command.headless = false;
+    command.no_taskbar = true;
+    CHECK(!command_needs_medium_integrity(command, 0x3000u));
+    command.no_taskbar = false;
+
+    // 只有会变成主进程的启动命令才值得重启；查询/退出类只是短命客户端。
+    command.kind = CommandKind::Start;
+    CHECK(command_needs_medium_integrity(command, 0x3000u));
+    command.kind = CommandKind::Inspect;
+    CHECK(!command_needs_medium_integrity(command, 0x3000u));
+    command.kind = CommandKind::Quit;
+    CHECK(!command_interacts_with_taskbar(command));
 }
 
 TEST(scope_validation) {
@@ -4472,6 +4503,11 @@ int wmain(int argc, wchar_t** argv) {
         }
         return mailbox_owner_child(scope, hold_ms);
     }
+
+    // 离线用例的宿主可能本身是管理员。隔离实例在这个变量下不做"降权重启"：用例要拿子进程句柄、
+    // 等它退出，重启会把真正干活的进程从那条关系里摘出去。变量只对 `--scope` 非空的实例生效，
+    // 生产实例（scope 为空）永远按任务栏完整性要求重启。
+    ::SetEnvironmentVariableW(L"DESKFEED_TEST_NO_DEELEVATE", L"1");
 
     std::string filter;
     bool timing = false;

@@ -47,7 +47,7 @@ DeskFeed 只有一个取数与状态决策的地方：主进程 `deskfeed.exe`�
 | `src/platform/` | `deskfeed_platform`、`deskfeed_symbols` | 日志、Win32 帮手、用户范围路径与安全描述符、控制台输出；符号解析（注入器与命令行工具用，负载一行都不碰）。 |
 | `src/net/` | `deskfeed_net` | 唯一的取数入口 `http_get` 与地址处理（解析、相对解析、脱敏）。 |
 | `src/display/` | `deskfeed_display` | 显示帧的有界线格式（`frame.*`）、显示邮箱（`mailbox.*`）与纯读数格式化器（`reading.*`）：主进程是唯一生产者，任务栏负载 DLL 只读最新一帧。这一层是主进程与负载共用的 seam。 |
-| `src/ipc/` | `deskfeed_ipc` | 命令行、控制通道（互斥体 + 隐藏窗口 + `WM_COPYDATA`）、设置落盘、进程绑定与代次。 |
+| `src/ipc/` | `deskfeed_ipc` | 命令行、控制通道（互斥体 + 隐藏窗口 + `WM_COPYDATA`）、设置落盘、进程绑定与代次，以及启动完整性（任务栏要求中完整性，高于它时降权重启）。 |
 | `src/master/` | `deskfeed` | 单实例生命周期、命令事务、取数调度、到期定时器、消息循环、显示面接线（悬浮窗 + 显示邮箱 + 任务栏编排）、把显示模型发布出去。 |
 | `src/payload/` | `deskfeed_payload`、`deskfeed_payload_test` | 注入 `explorer.exe` 的任务栏负载：只读最新显示帧、渲染进任务栏 XAML 树、带可证明的拆除门禁与进程守卫（见 [native-safety.md](native-safety.md)）。两个产物同源，只差 `DESKFEED_DLL_TEST_API`。 |
 | `src/inject/`、`src/probe/` | `deskfeed_inject_support`、`deskfeed-inject`、`deskfeed-probe` | 注入/卸载工具与自测宿主（探针自带 Win32 窗口与系统 XAML 岛，**绝不注入 explorer**）。 |

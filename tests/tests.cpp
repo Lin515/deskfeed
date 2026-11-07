@@ -584,6 +584,30 @@ TEST(health_failure_keeps_values_and_colours_them) {
     CHECK_EQ(view.items[0].value, std::string("54"));
 }
 
+TEST(health_keeps_menus_through_failure_and_replaces_them_on_accept) {
+    HealthState health;
+    health.set_configured(true);
+    health.apply_snapshot(
+        must_accept(body_with_menus(
+            "[{\"id\":\"gpt\",\"label\":\"切换 GPT 账号\",\"children\":"
+            "[{\"id\":\"a\",\"label\":\"主号\",\"command\":\"Switch GPT a\",\"checked\":true}]}]")),
+        1000);
+    CHECK_EQ(health.view().menus.size(), static_cast<std::size_t>(1));
+
+    // 失败只染红读数：菜单不是读数，协议要求这段时间菜单仍在、仍可点。
+    health.apply_failure(FailureKind::Transport, "连不上", 2000);
+    View const failed = health.view();
+    CHECK(failed.alarm);
+    CHECK_EQ(failed.menus.size(), static_cast<std::size_t>(1));
+    CHECK_EQ(failed.menus[0].label, std::string("切换 GPT 账号"));
+    CHECK_EQ(failed.menus[0].children.size(), static_cast<std::size_t>(1));
+    CHECK(failed.menus[0].children[0].checked);
+
+    // 下一份合法快照整份替换菜单：没有 menus 就是没有菜单，不找回旧的。
+    health.apply_snapshot(must_accept(body_with(one_item())), 3000);
+    CHECK(health.view().menus.empty());
+}
+
 TEST(health_recovery_restores_per_item_state) {
     HealthState health;
     health.set_configured(true);
@@ -1309,8 +1333,9 @@ TEST(frame_decode_rejects_inconsistent_payloads) {
     put_u32_le(long_id, 0);
     put_u32_le(long_id, 0);
     put_u32_le(long_id, 0);
-    put_u32_le(long_id, 0);
-    put_u32_le(long_id, 0);
+    put_u32_le(long_id, 0);  // screens_configured
+    put_u32_le(long_id, 0);  // screen_count
+    put_u32_le(long_id, 0);  // v3: menu_count
     put_u32_le(long_id, static_cast<std::uint32_t>(kMaxIdBytes + 1));
     put_u32_le(long_id, 0);
     put_u32_le(long_id, 0);
@@ -1378,6 +1403,203 @@ TEST(frame_decode_rejects_inconsistent_payloads) {
     CHECK(frame_decode(empty_frame.data(), empty_frame.size(), out));
     CHECK(out.kind == ViewKind::Waiting);
     CHECK(out.items.empty());
+}
+
+TEST(frame_roundtrip_preserves_menus) {
+    Frame frame = sample_frame();
+    Menu root;
+    root.id = "gpt-accounts";
+    root.label = "切换 GPT 账号";
+    root.children.push_back(MenuNode{"gpt-acc-1", "主号", "Switch GPT acc-1", true, true, {}});
+    root.children.push_back(MenuNode{"gpt-acc-2", "备用号（额度用完）", "Switch GPT acc-2", false,
+                                     false, {}});
+    MenuNode more;
+    more.id = "gpt-more";
+    more.label = "更多";
+    more.children.push_back(MenuNode{"gpt-acc-3", "小号", "Switch GPT acc-3", false, true, {}});
+    root.children.push_back(more);
+    frame.menus.push_back(root);
+
+    std::vector<unsigned char> payload;
+    CHECK(frame_encode(frame, payload));
+    CHECK(payload.size() <= kFramePayloadCapacity);
+
+    Frame decoded;
+    CHECK(frame_decode(payload.data(), payload.size(), decoded));
+    CHECK_EQ(decoded.menus.size(), static_cast<std::size_t>(1));
+    Menu const& menu = decoded.menus[0];
+    CHECK_EQ(menu.id, std::string("gpt-accounts"));
+    CHECK_EQ(menu.label, std::string("切换 GPT 账号"));
+    CHECK_EQ(menu.children.size(), static_cast<std::size_t>(3));
+    CHECK_EQ(menu.children[0].id, std::string("gpt-acc-1"));
+    CHECK_EQ(menu.children[0].command, std::string("Switch GPT acc-1"));
+    CHECK(menu.children[0].checked);
+    CHECK(menu.children[0].enabled);
+    CHECK_EQ(menu.children[1].label, std::string("备用号（额度用完）"));
+    CHECK(!menu.children[1].checked);
+    CHECK(!menu.children[1].enabled);
+    CHECK_EQ(menu.children[1].command, std::string("Switch GPT acc-2"));
+    // 分组：没有指令、没有 √，子项照旧带回。
+    CHECK_EQ(menu.children[2].label, std::string("更多"));
+    CHECK_EQ(menu.children[2].command, std::string());
+    CHECK_EQ(menu.children[2].children.size(), static_cast<std::size_t>(1));
+    CHECK_EQ(menu.children[2].children[0].command, std::string("Switch GPT acc-3"));
+    // 读数与菜单互不影响。
+    CHECK_EQ(decoded.items.size(), static_cast<std::size_t>(2));
+}
+
+TEST(frame_menu_limits_and_shape_rejections) {
+    std::vector<unsigned char> payload;
+
+    // 菜单根数超过协议上限。
+    Frame too_many_menus;
+    for (std::size_t index = 0; index <= kMaxMenus; ++index) {
+        too_many_menus.menus.push_back(Menu{"m" + std::to_string(index), "M",
+                                            {MenuNode{"n", "N", "cmd", false, true, {}}}});
+    }
+    CHECK(!frame_encode(too_many_menus, payload));
+
+    // 节点总数（含菜单根）超过 128：4 × (1 根 + 32 叶) = 132。
+    Frame too_many_nodes;
+    for (std::size_t index = 0; index < kMaxMenus; ++index) {
+        Menu menu{"m" + std::to_string(index), "M", {}};
+        for (std::size_t child = 0; child < kMaxMenuChildren; ++child) {
+            menu.children.push_back(MenuNode{"n" + std::to_string(child), "N", "cmd", false, true,
+                                             {}});
+        }
+        too_many_nodes.menus.push_back(menu);
+    }
+    CHECK(!frame_encode(too_many_nodes, payload));
+
+    // 层级超过 3：根之下第 4 层。
+    Frame too_deep;
+    MenuNode level4{"n4", "N4", "cmd", false, true, {}};
+    MenuNode level3{"n3", "N3", "", false, true, {level4}};
+    MenuNode level2{"n2", "N2", "", false, true, {level3}};
+    MenuNode level1{"n1", "N1", "", false, true, {level2}};
+    too_deep.menus.push_back(Menu{"m", "M", {level1}});
+    CHECK(!frame_encode(too_deep, payload));
+
+    // 形状：分组带 √、分组带指令、叶子带子项、两者都不带、菜单根没有子项，都不合法。
+    Frame group_checked;
+    group_checked.menus.push_back(
+        Menu{"m", "M", {MenuNode{"g", "G", "", true, true, {MenuNode{"l", "L", "c", false, true, {}}}}}});
+    CHECK(!frame_encode(group_checked, payload));
+
+    Frame node_both;
+    node_both.menus.push_back(
+        Menu{"m", "M", {MenuNode{"n", "N", "cmd", false, true, {MenuNode{"l", "L", "c", false, true, {}}}}}});
+    CHECK(!frame_encode(node_both, payload));
+
+    Frame node_neither;
+    node_neither.menus.push_back(Menu{"m", "M", {MenuNode{"n", "N", "", false, true, {}}}});
+    CHECK(!frame_encode(node_neither, payload));
+
+    Frame empty_root;
+    empty_root.menus.push_back(Menu{"m", "M", {}});
+    CHECK(!frame_encode(empty_root, payload));
+
+    // 文本超限：指令、菜单根 label、节点 id。
+    Frame long_command;
+    long_command.menus.push_back(Menu{
+        "m", "M", {MenuNode{"n", "N", std::string(kMaxCommandBytes + 1, 'c'), false, true, {}}}});
+    CHECK(!frame_encode(long_command, payload));
+
+    Frame long_label;
+    long_label.menus.push_back(Menu{"m", std::string(kMaxLabelBytes + 1, 'L'),
+                                    {MenuNode{"n", "N", "c", false, true, {}}}});
+    CHECK(!frame_encode(long_label, payload));
+
+    Frame long_id;
+    long_id.menus.push_back(
+        Menu{"m", "M", {MenuNode{std::string(kMaxIdBytes + 1, 'i'), "N", "c", false, true, {}}}});
+    CHECK(!frame_encode(long_id, payload));
+
+    // 解码侧：手工载荷也必须逐项拒绝。先铺一个“没有条目、没有屏幕”的合法前导。
+    auto prefix = []() {
+        std::vector<unsigned char> bytes;
+        put_u32_le(bytes, 0);  // item_count
+        put_u32_le(bytes, 1);  // kind = content
+        put_u32_le(bytes, 0);  // alarm
+        put_u32_le(bytes, 0);  // failure
+        put_u32_le(bytes, 0);  // reason_bytes
+        put_u32_le(bytes, 0);  // screens_configured
+        put_u32_le(bytes, 0);  // screen_count
+        return bytes;
+    };
+    // 菜单节与条目同一套约定：先写这一条的全部长度字段，再写文本。
+    auto put_menu_header = [](std::vector<unsigned char>& bytes, std::string const& id,
+                              std::string const& label, std::uint32_t child_count) {
+        put_u32_le(bytes, static_cast<std::uint32_t>(id.size()));
+        put_u32_le(bytes, static_cast<std::uint32_t>(label.size()));
+        put_u32_le(bytes, child_count);
+        bytes.insert(bytes.end(), id.begin(), id.end());
+        bytes.insert(bytes.end(), label.begin(), label.end());
+    };
+    auto put_node = [](std::vector<unsigned char>& bytes, std::uint32_t flags,
+                       std::string const& id, std::string const& label,
+                       std::string const& command, std::uint32_t child_count) {
+        put_u32_le(bytes, flags);
+        put_u32_le(bytes, static_cast<std::uint32_t>(id.size()));
+        put_u32_le(bytes, static_cast<std::uint32_t>(label.size()));
+        put_u32_le(bytes, static_cast<std::uint32_t>(command.size()));
+        put_u32_le(bytes, child_count);
+        bytes.insert(bytes.end(), id.begin(), id.end());
+        bytes.insert(bytes.end(), label.begin(), label.end());
+        bytes.insert(bytes.end(), command.begin(), command.end());
+    };
+    Frame out;
+
+    // 菜单根数越界。
+    std::vector<unsigned char> bad = prefix();
+    put_u32_le(bad, static_cast<std::uint32_t>(kMaxMenus) + 1);
+    CHECK(!frame_decode(bad.data(), bad.size(), out));
+
+    // 菜单根没有子项。
+    bad = prefix();
+    put_u32_le(bad, 1);  // menu_count
+    put_menu_header(bad, "m", "M", 0);
+    CHECK(!frame_decode(bad.data(), bad.size(), out));
+
+    // 节点 flags 只有 bit0/bit1。
+    bad = prefix();
+    put_u32_le(bad, 1);  // menu_count
+    put_menu_header(bad, "m", "M", 1);
+    put_node(bad, 4, "n", "N", "cmd", 0);
+    CHECK(!frame_decode(bad.data(), bad.size(), out));
+
+    // 同一个节点既带指令又带子项。
+    bad = prefix();
+    put_u32_le(bad, 1);
+    put_menu_header(bad, "m", "M", 1);
+    put_node(bad, 2, "n", "N", "cmd", 1);
+    CHECK(!frame_decode(bad.data(), bad.size(), out));
+
+    // 节点总数越界：4 棵 × (1 根 + 32 叶) = 132 个节点。
+    bad = prefix();
+    put_u32_le(bad, static_cast<std::uint32_t>(kMaxMenus));
+    for (std::size_t menu = 0; menu < kMaxMenus; ++menu) {
+        put_menu_header(bad, "m" + std::to_string(menu), "M", kMaxMenuChildren);
+        for (std::size_t child = 0; child < kMaxMenuChildren; ++child) {
+            put_node(bad, 2, "n", "N", "cmd", 0);
+        }
+    }
+    CHECK(!frame_decode(bad.data(), bad.size(), out));
+    // 正好 128 个节点（4 根 + 32+32+32+28 叶）就是合法的：拒绝来自节点预算，不是别的。
+    bad = prefix();
+    put_u32_le(bad, static_cast<std::uint32_t>(kMaxMenus));
+    std::size_t const last_children = kMaxMenuNodes - kMaxMenus - (kMaxMenus - 1) * kMaxMenuChildren;
+    for (std::size_t menu = 0; menu < kMaxMenus; ++menu) {
+        std::size_t const children =
+            menu + 1 == kMaxMenus ? last_children : kMaxMenuChildren;
+        put_menu_header(bad, "m" + std::to_string(menu), "M",
+                        static_cast<std::uint32_t>(children));
+        for (std::size_t child = 0; child < children; ++child) {
+            put_node(bad, 2, "n", "N", "cmd", 0);
+        }
+    }
+    CHECK(frame_decode(bad.data(), bad.size(), out));
+    CHECK_EQ(out.menus.size(), kMaxMenus);
 }
 
 TEST(display_mailbox_reports_missing_and_foreign_producers) {

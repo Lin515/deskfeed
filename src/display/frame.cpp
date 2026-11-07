@@ -12,6 +12,21 @@
 //     u32 screens_configured   （0 / 1）
 //     u32 screen_count
 //     每条屏幕一条：u32 id_bytes + id 的 UTF-8 字节
+//   v3 起是菜单节：
+//     u32 menu_count
+//     每棵菜单一条：
+//       u32 id_bytes
+//       u32 label_bytes
+//       u32 child_count
+//       id / label 的 UTF-8 字节（按上面的顺序，无填充）
+//       每个节点一条（前序遍历，父在子前，长度字段先于文本，与条目同一套约定）：
+//         u32 flags           （bit0 √、bit1 表示 enabled）
+//         u32 id_bytes
+//         u32 label_bytes
+//         u32 command_bytes   （分组为 0）
+//         u32 child_count     （叶子为 0）
+//         id / label / command 的 UTF-8 字节（按上面的顺序，无填充）
+//         子节点紧随其后
 //   之后每条 item 一条记录：
 //     u32 state           （0 ok / 1 warn / 2 error）
 //     u32 id_bytes
@@ -149,6 +164,160 @@ struct Cursor {
     }
 };
 
+// ---------- 生产端菜单（v3） ----------
+//
+// 线上只承载形状与文本，不加任何语义。编码与解码都按协议容量边界拒绝越界，并且都强制
+// “分组与叶子二选一”这一条形状规则——读端拿到的每个节点要么带子项、要么带指令。
+
+std::uint32_t menu_node_flags(bool checked, bool enabled) {
+    return (checked ? 1u : 0u) | (enabled ? 2u : 0u);
+}
+
+bool menu_text_valid(std::string const& text, std::size_t limit, bool required) {
+    if (text.size() > limit) {
+        return false;
+    }
+    return !required || !text.empty();
+}
+
+// 分组（有子项）不能带指令与 √；叶子（有指令）不能带子项；两个都不带同样不合法。
+bool menu_node_shape_valid(bool has_children, bool has_command, bool checked) {
+    if (has_children == has_command) {
+        return false;
+    }
+    return !(has_children && checked);
+}
+
+bool encode_menu_node(MenuNode const& node, std::size_t depth, std::size_t& node_budget,
+                      std::vector<unsigned char>& out) {
+    if (depth > kMaxMenuDepth || node_budget == 0) {
+        return false;
+    }
+    if (!menu_node_shape_valid(!node.children.empty(), !node.command.empty(), node.checked)) {
+        return false;
+    }
+    if (!menu_text_valid(node.id, kMaxIdBytes, true) ||
+        !menu_text_valid(node.label, kMaxLabelBytes, true) ||
+        node.command.size() > kMaxCommandBytes ||
+        node.children.size() > kMaxMenuChildren) {
+        return false;
+    }
+    --node_budget;
+    // 与条目那一节同一套约定：先写这一条的全部长度字段，再写文本。分组与叶子的区别只在
+    // command_bytes / child_count 的取值上，读端不需要回溯。
+    put_u32(out, menu_node_flags(node.checked, node.enabled));
+    put_u32(out, static_cast<std::uint32_t>(node.id.size()));
+    put_u32(out, static_cast<std::uint32_t>(node.label.size()));
+    put_u32(out, static_cast<std::uint32_t>(node.command.size()));
+    put_u32(out, static_cast<std::uint32_t>(node.children.size()));
+    put_bytes(out, node.id);
+    put_bytes(out, node.label);
+    put_bytes(out, node.command);
+    for (MenuNode const& child : node.children) {
+        if (!encode_menu_node(child, depth + 1, node_budget, out)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool encode_menu(Menu const& menu, std::size_t& node_budget, std::vector<unsigned char>& out) {
+    if (node_budget == 0) {
+        return false;
+    }
+    if (!menu_text_valid(menu.id, kMaxIdBytes, true) ||
+        !menu_text_valid(menu.label, kMaxLabelBytes, true) || menu.children.empty() ||
+        menu.children.size() > kMaxMenuChildren) {
+        return false;
+    }
+    --node_budget;  // 菜单根也算一个节点（协议的节点总数含菜单根）
+    put_u32(out, static_cast<std::uint32_t>(menu.id.size()));
+    put_u32(out, static_cast<std::uint32_t>(menu.label.size()));
+    put_u32(out, static_cast<std::uint32_t>(menu.children.size()));
+    put_bytes(out, menu.id);
+    put_bytes(out, menu.label);
+    for (MenuNode const& child : menu.children) {
+        if (!encode_menu_node(child, 1, node_budget, out)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool decode_menu_node(Cursor& cursor, std::size_t depth, std::size_t& node_budget, MenuNode& out) {
+    if (depth > kMaxMenuDepth || node_budget == 0) {
+        return false;
+    }
+    std::uint32_t flags = 0;
+    std::uint32_t id_bytes = 0;
+    std::uint32_t label_bytes = 0;
+    std::uint32_t command_bytes = 0;
+    std::uint32_t child_count = 0;
+    if (!cursor.read_u32(flags) || !cursor.read_u32(id_bytes) || !cursor.read_u32(label_bytes) ||
+        !cursor.read_u32(command_bytes) || !cursor.read_u32(child_count)) {
+        return false;
+    }
+    if (flags > 3u || child_count > kMaxMenuChildren) {
+        return false;
+    }
+    if (!cursor.read_text(id_bytes, kMaxIdBytes, out.id) || out.id.empty()) {
+        return false;
+    }
+    if (!cursor.read_text(label_bytes, kMaxLabelBytes, out.label) || out.label.empty()) {
+        return false;
+    }
+    if (!cursor.read_text(command_bytes, kMaxCommandBytes, out.command)) {
+        return false;
+    }
+    out.checked = (flags & 1u) != 0;
+    out.enabled = (flags & 2u) != 0;
+    --node_budget;
+    if (!menu_node_shape_valid(child_count != 0, !out.command.empty(), out.checked)) {
+        return false;
+    }
+    out.children.reserve(child_count);
+    for (std::uint32_t index = 0; index < child_count; ++index) {
+        MenuNode child;
+        if (!decode_menu_node(cursor, depth + 1, node_budget, child)) {
+            return false;
+        }
+        out.children.push_back(std::move(child));
+    }
+    return true;
+}
+
+bool decode_menu(Cursor& cursor, std::size_t& node_budget, Menu& out) {
+    if (node_budget == 0) {
+        return false;
+    }
+    std::uint32_t id_bytes = 0;
+    std::uint32_t label_bytes = 0;
+    std::uint32_t child_count = 0;
+    if (!cursor.read_u32(id_bytes) || !cursor.read_u32(label_bytes) ||
+        !cursor.read_u32(child_count)) {
+        return false;
+    }
+    if (child_count == 0 || child_count > kMaxMenuChildren) {
+        return false;
+    }
+    if (!cursor.read_text(id_bytes, kMaxIdBytes, out.id) || out.id.empty()) {
+        return false;
+    }
+    if (!cursor.read_text(label_bytes, kMaxLabelBytes, out.label) || out.label.empty()) {
+        return false;
+    }
+    --node_budget;
+    out.children.reserve(child_count);
+    for (std::uint32_t index = 0; index < child_count; ++index) {
+        MenuNode child;
+        if (!decode_menu_node(cursor, 1, node_budget, child)) {
+            return false;
+        }
+        out.children.push_back(std::move(child));
+    }
+    return true;
+}
+
 }  // namespace
 
 Frame frame_from_view(View const& view) {
@@ -157,6 +326,7 @@ Frame frame_from_view(View const& view) {
     frame.alarm = view.alarm;
     frame.failure = view.failure;
     frame.reason = view.reason;
+    frame.menus = view.menus;
     frame.items.reserve(view.items.size());
     for (ViewItem const& item : view.items) {
         FrameItem out;
@@ -175,6 +345,9 @@ bool frame_encode(Frame const& frame, std::vector<unsigned char>& out) {
         return false;
     }
     if (frame.screens.size() > kMaxTaskbarScreens) {
+        return false;
+    }
+    if (frame.menus.size() > kMaxMenus) {
         return false;
     }
     if (!frame.screens_configured && !frame.screens.empty()) {
@@ -204,6 +377,15 @@ bool frame_encode(Frame const& frame, std::vector<unsigned char>& out) {
         }
         put_u32(out, static_cast<std::uint32_t>(screen.size()));
         put_bytes(out, screen);
+    }
+
+    put_u32(out, static_cast<std::uint32_t>(frame.menus.size()));
+    std::size_t node_budget = kMaxMenuNodes;
+    for (Menu const& menu : frame.menus) {
+        if (!encode_menu(menu, node_budget, out)) {
+            out.clear();
+            return false;
+        }
     }
 
     for (FrameItem const& item : frame.items) {
@@ -284,6 +466,20 @@ bool frame_decode(unsigned char const* payload, std::size_t payload_bytes, Frame
             return false;
         }
         decoded.screens.push_back(std::move(screen));
+    }
+
+    std::uint32_t menu_count = 0;
+    if (!cursor.read_u32(menu_count) || menu_count > kMaxMenus) {
+        return false;
+    }
+    std::size_t node_budget = kMaxMenuNodes;
+    decoded.menus.reserve(menu_count);
+    for (std::uint32_t index = 0; index < menu_count; ++index) {
+        Menu menu;
+        if (!decode_menu(cursor, node_budget, menu)) {
+            return false;
+        }
+        decoded.menus.push_back(std::move(menu));
     }
 
     decoded.items.reserve(item_count);

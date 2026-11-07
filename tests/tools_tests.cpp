@@ -849,7 +849,7 @@ void run_frame_cases() {
     patch_u32(bad, 16, static_cast<std::uint32_t>(kFrameMaxReasonBytes) + 1);
     check(!frame_decode(bad.data(), bad.size(), sink), "frame/decode rejects oversized reason");
 
-    std::size_t const first_item = 28 + original.reason.size();
+    std::size_t const first_item = 32 + original.reason.size();
     bad = payload;
     patch_u32(bad, first_item, 3);
     check(!frame_decode(bad.data(), bad.size(), sink), "frame/decode rejects unknown state");
@@ -879,6 +879,29 @@ void run_frame_cases() {
     }
     check(!frame_encode(too_many, scratch), "frame/encode rejects too many items");
 
+    // v3 生产端菜单：往返带回 √ / 置灰与指令；没有菜单与空表同形。
+    {
+        Frame with_menu = frame_with_states();
+        MenuNode leaf{"gpt-a", "主号", "Switch GPT a", true, true, {}};
+        MenuNode off{"gpt-b", "备用号", "Switch GPT b", false, false, {}};
+        with_menu.menus.push_back(Menu{"gpt", "切换 GPT 账号", {leaf, off}});
+        std::vector<unsigned char> menu_payload;
+        check(frame_encode(with_menu, menu_payload), "frame/encode-menu");
+        Frame menu_back{};
+        check(frame_decode(menu_payload.data(), menu_payload.size(), menu_back),
+              "frame/decode-menu");
+        check_eq(menu_back.menus.size(), static_cast<std::size_t>(1), "frame/decode-menu count");
+        check_eq(menu_back.menus[0].label, std::string("切换 GPT 账号"),
+                 "frame/decode-menu label");
+        check_eq(menu_back.menus[0].children.size(), static_cast<std::size_t>(2),
+                 "frame/decode-menu children");
+        check_eq(menu_back.menus[0].children[0].command, std::string("Switch GPT a"),
+                 "frame/decode-menu command");
+        check(menu_back.menus[0].children[0].checked, "frame/decode-menu checked");
+        check(!menu_back.menus[0].children[1].enabled, "frame/decode-menu disabled");
+        check_eq(menu_back.items.size(), static_cast<std::size_t>(3), "frame/decode-menu items");
+    }
+
     // frame_from_view 只搬字段，不解释：View → Frame 的映射要逐项一致。
     View view;
     view.kind = ViewKind::Content;
@@ -886,8 +909,13 @@ void run_frame_cases() {
     view.failure = FailureKind::Timeout;
     view.reason = "timed out";
     view.items.push_back(ViewItem{"cpu", "CPU", "54C", ItemState::Ok, "sampled"});
+    view.menus.push_back(
+        Menu{"gpt", "切换 GPT 账号", {MenuNode{"gpt-a", "主号", "Switch GPT a", true, true, {}}}});
     Frame const mapped = frame_from_view(view);
     check_eq(mapped.items.size(), static_cast<std::size_t>(1), "frame/from-view items");
+    check_eq(mapped.menus.size(), static_cast<std::size_t>(1), "frame/from-view menus");
+    check_eq(mapped.menus[0].children[0].command, std::string("Switch GPT a"),
+             "frame/from-view menu command");
     check_eq(static_cast<int>(mapped.failure), static_cast<int>(FailureKind::Timeout),
              "frame/from-view failure");
     check(mapped.alarm, "frame/from-view alarm");

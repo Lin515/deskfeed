@@ -13,8 +13,8 @@
 // 放进共享内存交给任务栏负载 DLL。这是“主进程 → 显示邮箱”这条 seam 的唯一线格式。
 //
 // 设计要点（与 docs/taskbar-injection.md 的“显示邮箱”一致）：
-//   * 载荷是纯通用的：只有 kind / alarm / failure / reason 与每条 item 的
-//     id / label / value / state / detail。没有任何业务语义，负载 DLL 不做解释。
+//   * 载荷是纯通用的：只有 kind / alarm / failure / reason、托盘屏幕配置、生产端菜单与每条
+//     item 的 id / label / value / state / detail。没有任何业务语义，负载 DLL 不做解释。
 //   * 有界：载荷上限由协议容量边界算出（常量只在 core/snapshot.h 定义），
 //     解码时逐字段做边界检查，越界即整帧拒绝，绝不无界读取共享内存。
 //   * 编解码只有这一份实现，主进程与负载不可能对线格式有第二种解释。
@@ -23,7 +23,8 @@ namespace deskfeed {
 
 inline constexpr std::uint32_t kFrameMagic = 0x32464644;  // 'D','F','F','2'
 // v2：在读数之前增加“任务栏屏幕配置”一节（是否显式配置 + 启用的屏幕标识表）。
-inline constexpr std::uint32_t kFrameVersion = 2;
+// v3：在屏幕配置之后增加“生产端菜单”一节（每棵菜单的根 + 递归节点，含 √ / 置灰与指令）。
+inline constexpr std::uint32_t kFrameVersion = 3;
 
 // 整体失败原因的长度上限（实现选择）。失败原因是主进程自己写的一行说明，
 // 不是生产端文本，所以单独给一个上限而不是套用 detail 的。
@@ -38,10 +39,20 @@ inline constexpr std::size_t kFrameScreensOverhead = 2 * sizeof(std::uint32_t);
 inline constexpr std::size_t kFrameScreensCapacity =
     kMaxTaskbarScreens * (kMaxTaskbarScreenIdBytes + sizeof(std::uint32_t)) +
     kFrameScreensOverhead;
+// 生产端菜单的线上开销（v3）。菜单根没有 √/置灰与指令，只有 id / label / 子项数；节点另有
+// flags 与指令长度字段。上界按协议容量算；菜单根既算进“根”的预算、也算进“节点”的预算
+// （协议里节点总数本来就含菜单根），所以这是一个偏松但绝不偏小的上界。
+inline constexpr std::size_t kFrameMenuRootOverhead = 3 * sizeof(std::uint32_t);
+inline constexpr std::size_t kFrameMenuNodeOverhead = 5 * sizeof(std::uint32_t);
+inline constexpr std::size_t kFrameMenusCapacity =
+    sizeof(std::uint32_t) +  // menu_count
+    kMaxMenus * (kMaxIdBytes + kMaxLabelBytes + kFrameMenuRootOverhead) +
+    kMaxMenuNodes * (kMaxIdBytes + kMaxLabelBytes + kMaxCommandBytes + kFrameMenuNodeOverhead);
 inline constexpr std::size_t kFramePayloadCapacity =
     kMaxItems * (kMaxIdBytes + kMaxLabelBytes + kMaxValueBytes + kMaxDetailBytes +
                  kFramePerItemOverhead) +
-    kFrameMaxReasonBytes + kFrameScreensCapacity + 8 * sizeof(std::uint32_t);
+    kFrameMaxReasonBytes + kFrameScreensCapacity + kFrameMenusCapacity +
+    8 * sizeof(std::uint32_t);
 
 // 显示帧里的一条。字段与 core/health.h 的 ViewItem 一一对应。
 struct FrameItem {
@@ -66,6 +77,10 @@ struct Frame {
     // 用户明确配置为不在任何任务栏显示（这种配置不触发主屏退化）。
     bool screens_configured = false;
     std::vector<std::string> screens;
+    // 生产端菜单（v3）。直接复用协议里的 `Menu` / `MenuNode`：节点形状（分组 or 叶子）、
+    // √ 与置灰都在那里定义，再造一套镜像类型只会多一处会走样的口径。菜单内容与指令文本
+    // 全部由生产端定义，这一层与负载都不解释。
+    std::vector<Menu> menus;
     std::vector<FrameItem> items;
 };
 

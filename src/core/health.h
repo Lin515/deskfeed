@@ -52,6 +52,9 @@ struct View {
     bool alarm = false;  // 整体失效：所有条目的值都要按失效色渲染
     FailureKind failure = FailureKind::None;
     std::string reason;
+    // 生产端菜单：随每一份被接纳的快照**整份替换**，失败/过期期间照旧保留（协议要求这段
+    // 时间里菜单仍在、仍可点）。它不是读数，不参与整体失效的染色与到期判断。
+    std::vector<Menu> menus;
 };
 
 class HealthState {

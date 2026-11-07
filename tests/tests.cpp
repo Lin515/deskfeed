@@ -11,11 +11,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -2042,6 +2044,28 @@ public:
         return L"http://127.0.0.1:" + std::to_wstring(port_) + path;
     }
 
+    // 最近一次请求的原样记录：指令回传用例要核对“方法、Content-Type、指令正文”都按约定送达。
+    std::wstring last_method() const {
+        std::lock_guard<std::mutex> guard(record_mutex_);
+        return last_method_;
+    }
+    std::wstring last_path() const {
+        std::lock_guard<std::mutex> guard(record_mutex_);
+        return last_path_;
+    }
+    std::string last_body() const {
+        std::lock_guard<std::mutex> guard(record_mutex_);
+        return last_body_;
+    }
+    std::string last_content_type() const {
+        std::lock_guard<std::mutex> guard(record_mutex_);
+        return last_content_type_;
+    }
+    int request_count() const {
+        std::lock_guard<std::mutex> guard(record_mutex_);
+        return request_count_;
+    }
+
     void stop() {
         stop_.store(true);
         if (thread_.joinable()) {
@@ -2058,6 +2082,14 @@ public:
     }
 
 private:
+    // 最近一次请求的记录（测试线程读、服务线程写，所以带一把锁）。
+    mutable std::mutex record_mutex_;
+    std::wstring last_method_;
+    std::wstring last_path_;
+    std::string last_body_;
+    std::string last_content_type_;
+    int request_count_ = 0;
+
     static std::string ok_body() {
         return "{\"version\":1,\"items\":[{\"id\":\"cpu\",\"label\":\"CPU\",\"value\":\"54\\u2103\"}]}";
     }
@@ -2121,13 +2153,80 @@ private:
             }
             request.append(buffer, static_cast<std::size_t>(got));
         }
+        std::string method;
         std::string path;
         std::size_t const first = request.find(' ');
         if (first != std::string::npos) {
+            method = request.substr(0, first);
             std::size_t const second = request.find(' ', first + 1);
             if (second != std::string::npos) {
                 path = request.substr(first + 1, second - first - 1);
             }
+        }
+
+        // 头部读完再按 Content-Length 把正文读全：POST 的指令正文可能超过一次 recv，
+        // 而且“原样送达”正是这些用例要核对的东西。
+        std::string content_type;
+        std::string body;
+        std::size_t const head_end = request.find("\r\n\r\n");
+        if (head_end != std::string::npos) {
+            std::string const head = request.substr(0, head_end);
+            std::string lower = head;
+            for (char& character : lower) {
+                character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+            }
+            std::size_t const type_at = lower.find("content-type:");
+            if (type_at != std::string::npos) {
+                std::size_t const value_at = type_at + 13;
+                std::size_t const value_end = head.find("\r\n", value_at);
+                content_type = head.substr(value_at, value_end == std::string::npos
+                                                        ? std::string::npos
+                                                        : value_end - value_at);
+            }
+            std::size_t wanted = 0;
+            std::size_t const length_at = lower.find("content-length:");
+            if (length_at != std::string::npos) {
+                wanted = static_cast<std::size_t>(
+                    std::strtoul(lower.c_str() + length_at + 15, nullptr, 10));
+            }
+            body = request.substr(head_end + 4);
+            while (body.size() < wanted && request.size() < 65536) {
+                int const got = ::recv(client, buffer, static_cast<int>(sizeof(buffer)), 0);
+                if (got <= 0) {
+                    break;
+                }
+                body.append(buffer, static_cast<std::size_t>(got));
+            }
+        }
+        {
+            std::lock_guard<std::mutex> guard(record_mutex_);
+            last_method_ = wide_from_utf8(method);
+            last_path_ = wide_from_utf8(path);
+            last_body_ = body;
+            last_content_type_ = content_type;
+            ++request_count_;
+        }
+
+        if (method == "POST" && path == "/cmd-accept") {
+            // 2xx 且没有正文：指令回传只认状态码。
+            std::string const head =
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            send_all(client, head);
+            return;
+        }
+        if (method == "POST" && path == "/cmd-307") {
+            // 307 会原样转发方法与本正文：指令回传必须在这里停手，不能跟到 /ok 去。
+            std::string const head =
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: /ok\r\nContent-Length: 0\r\n"
+                "Connection: close\r\n\r\n";
+            send_all(client, head);
+            return;
+        }
+        if (method == "POST" && path == "/cmd-500") {
+            std::string const head =
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            send_all(client, head);
+            return;
         }
 
         if (path == "/ok") {
@@ -2317,6 +2416,72 @@ TEST(http_get_whole_budget_holds_on_slow_headers) {
     CHECK(result.failure == HttpFailure::Timeout);
     CHECK(elapsed >= 500);   // 不能在预算之前就早退
     CHECK(elapsed <= 2000);  // 也不能拖过预算（旧实现在这里是约 4 s 的固定天花板）
+}
+
+TEST(http_post_accepts_2xx_and_sends_the_command_verbatim) {
+    LoopbackServer server;
+    std::string error;
+    CHECK(server.start(error));
+
+    HttpLimits limits;
+    limits.timeout_ms = 3000;
+    std::string const command = "{\"version\":1,\"command\":\"Switch GPT acc-7f3a\"}";
+    HttpResult const result = http_post(server.url(L"/cmd-accept"), command, limits);
+
+    CHECK(result.ok);
+    CHECK_EQ(result.status, 204L);
+    // 指令原样送达：方法、路径、正文、Content-Type 都要对上，逐字节比较。
+    CHECK_EQ(server.last_method(), std::wstring(L"POST"));
+    CHECK_EQ(server.last_path(), std::wstring(L"/cmd-accept"));
+    CHECK_EQ(server.last_body(), command);
+    CHECK(server.last_content_type().find("application/json") != std::string::npos);
+}
+
+TEST(http_post_does_not_follow_redirects) {
+    LoopbackServer server;
+    std::string error;
+    CHECK(server.start(error));
+
+    HttpLimits limits;
+    limits.timeout_ms = 3000;
+    HttpResult const result = http_post(server.url(L"/cmd-307"), "{\"command\":\"x\"}", limits);
+
+    CHECK(!result.ok);
+    CHECK(result.failure == HttpFailure::Redirect);
+    CHECK_EQ(result.status, 307L);
+    // 没有跟到 /ok：整次回传只碰了一次网络。
+    CHECK_EQ(server.request_count(), 1);
+}
+
+TEST(http_post_rejects_non_2xx) {
+    LoopbackServer server;
+    std::string error;
+    CHECK(server.start(error));
+
+    HttpLimits limits;
+    limits.timeout_ms = 3000;
+    HttpResult const result = http_post(server.url(L"/cmd-500"), "{\"command\":\"x\"}", limits);
+
+    CHECK(!result.ok);
+    CHECK(result.failure == HttpFailure::Status);
+    CHECK_EQ(result.status, 500L);
+}
+
+TEST(http_post_whole_budget_holds) {
+    LoopbackServer server;
+    std::string error;
+    CHECK(server.start(error));
+
+    HttpLimits limits;
+    limits.timeout_ms = 600;
+    long long const started = tick_ms();
+    HttpResult const result = http_post(server.url(L"/slow-headers"), "{\"command\":\"x\"}", limits);
+    long long const elapsed = tick_ms() - started;
+
+    CHECK(!result.ok);
+    CHECK(result.failure == HttpFailure::Timeout);
+    CHECK(elapsed >= 500);
+    CHECK(elapsed <= 2000);
 }
 
 TEST(http_get_whole_budget_holds_on_slow_drip) {

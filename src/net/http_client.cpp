@@ -51,6 +51,9 @@ namespace {
 constexpr long long kDefaultTimeoutMs = 8000;
 constexpr long long kAbortPollMs = 50;     // 取消标志的轮询间隔（换源/退出要够快）
 constexpr long long kCloseWaitMs = 1500;   // 收句柄的礼貌等待上限（不是正确性依赖）
+// 指令回传的响应正文只“读掉丢弃”：封顶 4 KiB（与 docs/http.md 的「指令回传」一致），
+// 避免一个话痨端点把整次回传拖到预算边缘。
+constexpr std::size_t kMaxDrainedBytes = 4 * 1024;
 
 long long now_ms() { return static_cast<long long>(::GetTickCount64()); }
 
@@ -312,8 +315,21 @@ char const* http_failure_name(HttpFailure failure) {
     return "unknown";
 }
 
-HttpResult http_get(std::wstring const& url, HttpLimits const& limits,
-                    std::atomic<bool> const* abort) {
+namespace {
+
+// GET 与 POST 共用的请求描述。两者的差别只在方法、请求体与两条策略：是否跟重定向
+// （指令回传**不跟**：307/308 会把指令发到别处，而保存的地址才是生产端），以及是否保留
+// 响应正文（取数要正文，指令回传只要状态码，正文读掉丢弃）。
+struct RequestSpec {
+    wchar_t const* method = L"GET";
+    std::string body;
+    std::wstring content_type;
+    bool follow_redirects = true;
+    bool keep_body = true;
+};
+
+HttpResult run_request(std::wstring const& url, RequestSpec const& spec, HttpLimits const& limits,
+                       std::atomic<bool> const* abort) {
     long long const budget = limits.timeout_ms > 0 ? limits.timeout_ms : kDefaultTimeoutMs;
     long long const deadline = now_ms() + budget;
 
@@ -473,7 +489,7 @@ HttpResult http_get(std::wstring const& url, HttpLimits const& limits,
             break;
         }
 
-        request = ::WinHttpOpenRequest(connection, L"GET", parts.path.c_str(), nullptr,
+        request = ::WinHttpOpenRequest(connection, spec.method, parts.path.c_str(), nullptr,
                                        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                        parts.secure ? WINHTTP_FLAG_SECURE : 0);
         if (request == nullptr) {
@@ -491,10 +507,18 @@ HttpResult http_get(std::wstring const& url, HttpLimits const& limits,
         DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         ::WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy));
 
-        // 1) 发送请求
+        // 1) 发送请求（POST 带请求体与 Content-Type；GET 两样都没有）
+        std::wstring const headers =
+            spec.content_type.empty() ? std::wstring() : L"Content-Type: " + spec.content_type + L"\r\n";
         reset_flags(*ctx, request);
-        if (::WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA,
-                                 0, 0, 0) == FALSE) {
+        if (::WinHttpSendRequest(request,
+                                 headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(),
+                                 headers.empty() ? 0 : -1L,
+                                 spec.body.empty() ? WINHTTP_NO_REQUEST_DATA
+                                                   : static_cast<LPVOID>(
+                                                         const_cast<char*>(spec.body.data())),
+                                 static_cast<DWORD>(spec.body.size()),
+                                 static_cast<DWORD>(spec.body.size()), 0) == FALSE) {
             DWORD const code = ::GetLastError();
             if (code != ERROR_IO_PENDING) {
                 result = fail(classify(code, HttpFailure::Send),
@@ -534,6 +558,13 @@ HttpResult http_get(std::wstring const& url, HttpLimits const& limits,
         }
 
         if (is_redirect_status(status)) {
+            if (!spec.follow_redirects) {
+                // 指令回传不跟随重定向：307/308 会把指令原样发到别的主机去。
+                result = fail(HttpFailure::Redirect,
+                              "上游返回 " + std::to_string(status) + "，指令回传不跟随重定向",
+                              static_cast<long>(status));
+                break;
+            }
             std::wstring location;
             if (!query_location(request, location)) {
                 result = fail(HttpFailure::Status,
@@ -573,8 +604,12 @@ HttpResult http_get(std::wstring const& url, HttpLimits const& limits,
         }
 
         result.status = static_cast<long>(status);
-        if (status != 200) {
-            // 204 / 304 / 3xx（没有 Location）/ 4xx / 5xx 都不是快照。
+        // 取数只认 200（204 / 304 都不是快照）；指令回传认 2xx（201 / 202 / 204 都表示收下了，
+        // 而且它根本不看正文）。
+        bool const acceptable = spec.keep_body ? status == 200
+                                               : (status >= 200 && status < 300);
+        if (!acceptable) {
+            // 204 / 304 / 3xx（没有 Location）/ 4xx / 5xx 都不是合法的成功应答。
             result = fail(HttpFailure::Status, "上游状态码 " + std::to_string(status),
                           static_cast<long>(status));
             break;
@@ -582,7 +617,13 @@ HttpResult http_get(std::wstring const& url, HttpLimits const& limits,
 
         // 3) 逐块读正文（边读边判上限）。读到的字节先落在上下文持有的 read_scratch 上，
         //    读完成之后才拷进 body：取消时在途的那次读仍然有合法的内存可写。
+        //    指令回传不需要正文，但仍然读掉丢弃（让连接正常收尾），并且封顶——
+        //    目的是“把服务器的话收干净”，不是收下它。
         std::string body;
+        std::size_t drained = 0;
+        std::size_t const drain_cap = limits.max_body_bytes < kMaxDrainedBytes
+                                          ? limits.max_body_bytes
+                                          : kMaxDrainedBytes;
         bool body_done = false;
         bool body_failed = false;
         for (;;) {
@@ -634,8 +675,16 @@ HttpResult http_get(std::wstring const& url, HttpLimits const& limits,
 
             DWORD const read = read_bytes_read(*ctx);
             if (read > 0) {
-                body.append(reinterpret_cast<char const*>(scratch),
-                            static_cast<std::size_t>(read));
+                if (spec.keep_body) {
+                    body.append(reinterpret_cast<char const*>(scratch),
+                                static_cast<std::size_t>(read));
+                } else {
+                    drained += static_cast<std::size_t>(read);
+                    if (drained >= drain_cap) {
+                        body_done = true;  // 收够了：剩下的不要了，直接结束这一跳
+                        break;
+                    }
+                }
             }
             if (read == 0) {
                 body_done = true;
@@ -650,13 +699,15 @@ HttpResult http_get(std::wstring const& url, HttpLimits const& limits,
             break;
         }
 
-        if (body.empty()) {
+        if (spec.keep_body && body.empty()) {
             result = fail(HttpFailure::Empty, "响应正文是空的");
             break;
         }
         result.ok = true;
         result.failure = HttpFailure::None;
-        result.body = std::move(body);
+        if (spec.keep_body) {
+            result.body = std::move(body);
+        }
         break;
     }
 
@@ -667,6 +718,24 @@ HttpResult http_get(std::wstring const& url, HttpLimits const& limits,
     wait_for_close(*ctx);
     ctx->release();  // 驱动线程那一份；还有句柄未收完时对象继续活着
     return result;
+}
+
+}  // namespace
+
+HttpResult http_get(std::wstring const& url, HttpLimits const& limits,
+                    std::atomic<bool> const* abort) {
+    return run_request(url, RequestSpec{}, limits, abort);
+}
+
+HttpResult http_post(std::wstring const& url, std::string const& body, HttpLimits const& limits,
+                     std::atomic<bool> const* abort) {
+    RequestSpec spec;
+    spec.method = L"POST";
+    spec.body = body;
+    spec.content_type = L"application/json";
+    spec.follow_redirects = false;  // 指令只能回到保存的那份地址
+    spec.keep_body = false;         // 2xx 就是“收下了”，正文读掉丢弃
+    return run_request(url, spec, limits, abort);
 }
 
 }  // namespace deskfeed

@@ -6,9 +6,9 @@
 #include <cstddef>
 #include <string>
 
-// 唯一的外部取数入口：只发 GET，只接纳 200 + UTF-8 JSON。
+// 唯一的外部网络入口：取数只发 GET、只接纳 200；指令回传只发 POST、只认 2xx 且不跟重定向。
 //
-// 规则（见 docs/protocol.md 的“HTTP 规则与调度”，以及 docs/http.md 的实现说明）：
+// 规则（见 docs/protocol.md 的“HTTP 规则与调度”与“指令回传”，以及 docs/http.md 的实现说明）：
 //   * 一个墙钟预算管住整次取数，含重定向与正文读取；慢速滴流不会无限拖住线程；
 //     这一层用异步 WinHTTP + 自己的截止等待实现真正的整次取消（见 .cpp 顶部说明）；
 //   * 2xx 之外都不算快照：204 / 304 不能代替一次清空；清空必须以 200 + items: [] 表达；
@@ -55,5 +55,15 @@ struct HttpResult {
 // abort 非空时大约每 50 ms 检查一次，换源/退出的取消足够及时。
 HttpResult http_get(std::wstring const& url, HttpLimits const& limits,
                     std::atomic<bool> const* abort = nullptr);
+
+// 指令回传（docs/protocol.md 的“指令回传”）：把生产端给的那条指令原样 POST 回**同一份**
+// 快照地址，`Content-Type: application/json`。与取数共用同一套异步状态机与墙钟预算，
+// 但语义有意不同：
+//   * 只认 **2xx**（201 / 202 / 204 都算收下了），而且不看正文；
+//   * **不跟随任何 3xx**：307/308 会把指令原样转发到别的主机，指令只能回到保存的那份地址；
+//   * 响应正文读掉丢弃并封顶 4 KiB，只为了让连接正常收尾；
+//   * 失败不重试、不排队——是否重发由调用方决定，这一层只报告一次结果。
+HttpResult http_post(std::wstring const& url, std::string const& body, HttpLimits const& limits,
+                     std::atomic<bool> const* abort = nullptr);
 
 }  // namespace deskfeed

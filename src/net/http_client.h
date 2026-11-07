@@ -31,6 +31,7 @@ enum class HttpFailure {
     TooLarge,    // 正文超过 1 MiB
     Empty,       // 正文是空的
     Aborted,     // 主进程要求停手（收尾中）
+    Internal,    // 这一层自身出了异常（只用于指令回传线程的兜底）
 };
 
 char const* http_failure_name(HttpFailure failure);

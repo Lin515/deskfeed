@@ -63,10 +63,23 @@ struct Recorder {
     bool save_ok = true;
     bool taskbar_result = true;
     deskfeed::widget::WindowPreferences last_saved{};
+    // 生产端菜单被点中时转交给主进程的那三样东西（窗口不得改写其中任何一个）。
+    int menu_commands = 0;
+    std::wstring menu_id;
+    std::wstring node_id;
+    std::wstring command;
 };
 
 void on_refresh(void* context) { static_cast<Recorder*>(context)->refresh += 1; }
 void on_quit(void* context) { static_cast<Recorder*>(context)->quit += 1; }
+void on_menu_command(void* context, std::wstring const& menu_id, std::wstring const& node_id,
+                     std::wstring const& command) {
+    Recorder* recorder = static_cast<Recorder*>(context);
+    recorder->menu_commands += 1;
+    recorder->menu_id = menu_id;
+    recorder->node_id = node_id;
+    recorder->command = command;
+}
 bool on_taskbar(void* context, bool enabled) {
     Recorder* recorder = static_cast<Recorder*>(context);
     recorder->taskbar_calls += 1;
@@ -96,6 +109,7 @@ deskfeed::widget::WidgetCallbacks callbacks_for(Recorder& recorder) {
     callbacks.quit = &on_quit;
     callbacks.set_taskbar_component = &on_taskbar;
     callbacks.save_preferences = &on_save;
+    callbacks.menu_command = &on_menu_command;
     callbacks.context = &recorder;
     return callbacks;
 }
@@ -110,6 +124,23 @@ deskfeed::Frame content_frame(std::size_t items) {
         item.value = std::to_string(index) + "C";
         frame.items.push_back(std::move(item));
     }
+    return frame;
+}
+
+// 生产端菜单叶子的命令号起点（与 src/widget/window.cpp 的 kCmdProducerBase 一致）。
+constexpr UINT kCmdProducerBase = 20000;
+
+// 带一棵生产端菜单的一帧：根 `gpt-accounts` 下两个叶子，第一个 √，第二个置灰。
+deskfeed::Frame content_frame_with_menu() {
+    deskfeed::Frame frame = content_frame(2);
+    deskfeed::Menu menu;
+    menu.id = "gpt-accounts";
+    menu.label = "切换 GPT 账号";
+    menu.children.push_back(
+        deskfeed::MenuNode{"gpt-acc-1", "主号", "Switch GPT acc-1", true, true, {}});
+    menu.children.push_back(
+        deskfeed::MenuNode{"gpt-acc-2", "备用号", "Switch GPT acc-2", false, false, {}});
+    frame.menus.push_back(std::move(menu));
     return frame;
 }
 
@@ -1093,6 +1124,11 @@ struct MenuGateState {
     bool repeated_request_sent = false;  // 菜单开着的时候又递了一条右键请求
     int quit_calls = 0;
     int hidden_saves = 0;
+    // 生产端菜单：菜单里点中一个叶子之后交回主进程的那三样东西。
+    int menu_commands = 0;
+    std::wstring menu_command_id;
+    std::wstring menu_command_node;
+    std::wstring menu_command_text;
 };
 
 MenuGateState* g_menu_gate = nullptr;
@@ -1227,7 +1263,7 @@ DWORD WINAPI menu_gate_thread(void* param) {
     std::wstring error;
     state->widget_created = create_for_menu_gate(window, recorder, preferences, error);
     if (state->widget_created) {
-        window.apply(content_frame(2));
+        window.apply(content_frame_with_menu());
         state->widget = window.handle();
         // 菜单来源用**通知区域图标**的右键回调：它必须打开悬浮窗那一份菜单（同一个 HMENU）。
         // 这里仍把窗口摆到菜单要出现的位置，验证的是菜单与置顶守护的关系，与手势来源无关。
@@ -1252,6 +1288,15 @@ DWORD WINAPI menu_gate_thread(void* param) {
                 }
                 ::Sleep(5);
             }
+        }
+        // 菜单已经关掉，生产端菜单的叶子命令号仍然有效（下一次弹出前才重建）。按号点中第一个
+        // 叶子：窗口必须把（根 id、节点 id、指令原文）原样交回，不解释、不改写。
+        if (state->widget != nullptr) {
+            ::SendMessageW(state->widget, WM_COMMAND, kCmdProducerBase, 0);
+            state->menu_commands = recorder.menu_commands;
+            state->menu_command_id = recorder.menu_id;
+            state->menu_command_node = recorder.node_id;
+            state->menu_command_text = recorder.command;
         }
     }
     window.destroy();  // 偏好最后一次落盘也走这里；回调上下文必须活到它返回之后
@@ -1336,6 +1381,14 @@ void test_context_menu_stays_above_the_widget_through_the_topmost_guard() {
     check(state.repeated_request_sent, "the gate really sent a repeated right-click request");
     check(state.quit_calls == 0, "cancelling the menu (and the repeated request) never asks to quit");
     check(state.hidden_saves == 0, "cancelling the menu (and the repeated request) never hides");
+    // 生产端菜单：叶子点中之后转交的三样东西必须原样（窗口不解释、不改写指令）。
+    check(state.menu_commands == 1, "a producer menu leaf is forwarded exactly once");
+    check(state.menu_command_id == std::wstring(L"gpt-accounts"),
+          "the forwarded menu root id is the producer's own id");
+    check(state.menu_command_node == std::wstring(L"gpt-acc-1"),
+          "the forwarded node id is the producer's own id");
+    check(state.menu_command_text == std::wstring(L"Switch GPT acc-1"),
+          "the forwarded command is the producer's text, verbatim");
 
     deskfeed::log_close();
     // 全部判据都是 ASCII 子串（日志行首只有时间戳与线程号），不需要解码 UTF-8。
@@ -1362,6 +1415,11 @@ void test_context_menu_stays_above_the_widget_through_the_topmost_guard() {
         check(hits == 1, "a repeated right-click request while the menu is open opens no second menu");
         check(text.find("widget: context menu closed: command=0") != std::string::npos,
               "the production log records the menu returning the cancel command");
+        // 生产端菜单的整棵树也要落进那一行：菜单是模态的，这是唯一能核对结构的地方。
+        check(text.find("menu_roots=1") != std::string::npos,
+              "the menu log records one producer menu root");
+        check(text.find("tree=<") != std::string::npos,
+              "the menu log records the producer menu tree");
     }
     ::DeleteFileW(log_path.c_str());
     std::wstring directory = log_path;

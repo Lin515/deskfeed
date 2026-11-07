@@ -108,6 +108,8 @@ enum MenuCommand : UINT {
     kCmdTopmost = 6,
     // 「托盘屏幕」子菜单里的条目从 1000 起，按弹出时现查到的屏幕顺序编号。
     kCmdScreenBase = 1000,
+    // 生产端菜单的叶子从 20000 起，按每次弹出前重建时的展开顺序编号（见 producer_entries）。
+    kCmdProducerBase = 20000,
 };
 
 // 100 纳秒一格，这里换算成毫秒。双击判定与日志节流用它。
@@ -228,6 +230,21 @@ struct WidgetState {
     // 就把屏幕表冻结下来。screen_entries 与子菜单的命令号一一对应。
     HMENU screens_menu = nullptr;
     std::vector<WidgetScreenEntry> screen_entries;
+    // 固定头部的条目数：建菜单时记下来，重建尾部时按它删（屏幕子菜单没建起来时也不出错）。
+    int menu_head_items = 0;
+
+    // 生产端菜单：整份来自最新一帧（失败/过期期间也照样保留，见协议），每次弹出前按它重建
+    // 菜单项。窗口只画与转发，不解释节点含义、不判断点了有没有用。
+    std::vector<Menu> menus;
+    // 重建出来的生产端子菜单句柄：重建前单独销毁，收尾时随主菜单一起销毁。
+    std::vector<HMENU> producer_submenus;
+    // 叶子命令号（kCmdProducerBase + 下标）到（菜单根 id、节点 id、指令）的映射。
+    struct ProducerEntry {
+        std::wstring menu_id;
+        std::wstring node_id;
+        std::wstring command;
+    };
+    std::vector<ProducerEntry> producer_entries;
 
     // 通知区域图标。tray_added 表示 Shell 那一侧当前确实有这个图标（资源管理器重启后会变 false，
     // 由 TaskbarCreated 广播触发重新登记）；tray_icon_owned 决定收尾要不要 DestroyIcon。
@@ -259,6 +276,13 @@ void on_tray_double_click_of(WidgetState& self);
 // 把窗口叫到前面并（在可见时）抬到最前。control 的 ShowWidget 与托盘双击共用这一条。
 void show_on_request_of(WidgetState& self, wchar_t const* source);
 void create_context_menu_of(WidgetState& self);
+// 弹出前重建菜单尾部：分隔线 + 生产端菜单（没有菜单时连分隔线一起不出现）+ 分隔线 + 退出。
+// 每次弹出前重建，因为菜单随每一份被接纳的快照整份替换。
+void rebuild_context_menu_tail_of(WidgetState& self);
+void append_producer_node_of(WidgetState& self, HMENU parent, MenuNode const& node,
+                             std::wstring const& menu_id);
+// 一行能写进日志的菜单树（菜单是模态的，外面看不见；离线夹具靠它核对结构）。
+void append_menu_tree_text(std::vector<MenuNode> const& nodes, std::wstring& out);
 std::vector<std::pair<int, int>> segment_spans_of(WidgetState const& self, ReadingLine const& line,
                                                   int left);
 int line_width_of(WidgetState const& self, ReadingLine const& line);
@@ -565,10 +589,17 @@ void create_context_menu_of(WidgetState& self) {
         log_line(L"widget: cannot build the context menu");
         return;
     }
-    // 刷新 / 置顶悬浮窗 / 切换详细与精简 / 任务栏组件 / 托盘屏幕 / 隐藏与显示悬浮窗 / 退出。
+    // 菜单的固定头部（顺序固定，离线夹具按它核对文案）：刷新 / 显示·隐藏悬浮窗 / 置顶悬浮窗 /
+    // 切换至详细·精简 / 任务栏组件 / 托盘屏幕。尾部（分隔线 + 生产端菜单 + 分隔线 + 退出）
+    // 每次弹出前由 rebuild_context_menu_tail_of 重建：生产端菜单随快照整份替换，托盘屏幕
+    // 子菜单的条目也随拔插变化。
     // 勾只用来表示开关状态（置顶、任务栏组件、各托盘屏幕）；详细与隐藏那两项是动态文案，
     // 不表示状态。
     ::AppendMenuW(self.menu, MF_STRING, kCmdRefresh, L"刷新");
+    // 「隐藏悬浮窗」是开关（`[window] hidden` 跨启动保持），按当前状态给动态文案：
+    // 藏着就写「显示悬浮窗」，显示着就写「隐藏悬浮窗」。
+    ::AppendMenuW(self.menu, MF_STRING, kCmdHide,
+                  self.preferences.hidden ? L"显示悬浮窗" : L"隐藏悬浮窗");
     ::AppendMenuW(self.menu, MF_STRING, kCmdTopmost, L"置顶悬浮窗");
     ::AppendMenuW(self.menu, MF_STRING, kCmdExpanded,
                   self.preferences.expanded ? L"切换至精简" : L"切换至详细");
@@ -581,15 +612,115 @@ void create_context_menu_of(WidgetState& self) {
         ::AppendMenuW(self.menu, MF_POPUP, reinterpret_cast<UINT_PTR>(self.screens_menu),
                       L"托盘屏幕");
     }
-    // 「隐藏悬浮窗」是开关（`[window] hidden` 跨启动保持），按当前状态给动态文案：
-    // 藏着就写「显示悬浮窗」，显示着就写「隐藏悬浮窗」。
-    ::AppendMenuW(self.menu, MF_STRING, kCmdHide,
-                  self.preferences.hidden ? L"显示悬浮窗" : L"隐藏悬浮窗");
-    ::AppendMenuW(self.menu, MF_STRING, kCmdExit, L"退出");
     ::CheckMenuItem(self.menu, kCmdTopmost,
                     MF_BYCOMMAND | (self.preferences.topmost ? MF_CHECKED : MF_UNCHECKED));
     ::CheckMenuItem(self.menu, kCmdTaskbarComponent,
                     MF_BYCOMMAND | (self.preferences.taskbar_component ? MF_CHECKED : MF_UNCHECKED));
+    self.menu_head_items = static_cast<int>(::GetMenuItemCount(self.menu));
+}
+
+std::wstring menu_label_text(std::string const& utf8) {
+    // 生产端文本是纯文本：`&` 在 Win32 菜单里是助记符前缀，必须写成 `&&` 才能原样显示。
+    std::wstring text = wide_from_utf8(utf8);
+    std::wstring escaped;
+    escaped.reserve(text.size());
+    for (wchar_t const character : text) {
+        if (character == L'&') {
+            escaped.push_back(L'&');
+        }
+        escaped.push_back(character);
+    }
+    return escaped;
+}
+
+void append_menu_tree_text(std::vector<MenuNode> const& nodes, std::wstring& out) {
+    for (std::size_t index = 0; index < nodes.size(); ++index) {
+        if (index > 0) {
+            out += L",";
+        }
+        MenuNode const& node = nodes[index];
+        out += wide_from_utf8(node.label);
+        if (node.checked) {
+            out += L"√";
+        }
+        if (!node.enabled) {
+            out += L"×";
+        }
+        if (!node.children.empty()) {
+            out += L"[";
+            append_menu_tree_text(node.children, out);
+            out += L"]";
+        }
+    }
+}
+
+void append_producer_node_of(WidgetState& self, HMENU parent, MenuNode const& node,
+                             std::wstring const& menu_id) {
+    if (!node.children.empty()) {
+        HMENU submenu = ::CreatePopupMenu();
+        if (submenu == nullptr) {
+            return;
+        }
+        self.producer_submenus.push_back(submenu);
+        for (MenuNode const& child : node.children) {
+            append_producer_node_of(self, submenu, child, menu_id);
+        }
+        UINT const flags = MF_POPUP | (node.enabled ? 0u : static_cast<UINT>(MF_GRAYED));
+        ::AppendMenuW(parent, flags, reinterpret_cast<UINT_PTR>(submenu),
+                      menu_label_text(node.label).c_str());
+        return;
+    }
+    // 叶子：命令号按展开顺序分配，同时记下（菜单根 id、节点 id、指令）供点击时转发。
+    UINT const command = static_cast<UINT>(kCmdProducerBase + self.producer_entries.size());
+    UINT flags = MF_STRING;
+    if (node.checked) {
+        flags |= MF_CHECKED;
+    }
+    if (!node.enabled) {
+        flags |= MF_GRAYED;
+    }
+    ::AppendMenuW(parent, flags, command, menu_label_text(node.label).c_str());
+    WidgetState::ProducerEntry entry;
+    entry.menu_id = menu_id;
+    entry.node_id = wide_from_utf8(node.id);
+    entry.command = wide_from_utf8(node.command);
+    self.producer_entries.push_back(std::move(entry));
+}
+
+void rebuild_context_menu_tail_of(WidgetState& self) {
+    if (self.menu == nullptr) {
+        return;
+    }
+    // 先把上一次的尾部整段删掉（按位置删到只剩固定头部）。子菜单句柄要自己销毁：
+    // DeleteMenu 只把条目摘掉，不会销毁挂着的弹出菜单。
+    while (::GetMenuItemCount(self.menu) > self.menu_head_items) {
+        ::DeleteMenu(self.menu, static_cast<UINT>(self.menu_head_items), MF_BYPOSITION);
+    }
+    for (HMENU submenu : self.producer_submenus) {
+        ::DestroyMenu(submenu);
+    }
+    self.producer_submenus.clear();
+    self.producer_entries.clear();
+
+    // 生产端菜单：多个根按快照顺序排列。没有菜单时连分隔线一起不出现。
+    if (!self.menus.empty()) {
+        ::AppendMenuW(self.menu, MF_SEPARATOR, 0, nullptr);
+        for (Menu const& menu : self.menus) {
+            HMENU submenu = ::CreatePopupMenu();
+            if (submenu == nullptr) {
+                continue;
+            }
+            self.producer_submenus.push_back(submenu);
+            std::wstring const menu_id = wide_from_utf8(menu.id);
+            for (MenuNode const& node : menu.children) {
+                append_producer_node_of(self, submenu, node, menu_id);
+            }
+            ::AppendMenuW(self.menu, MF_POPUP, reinterpret_cast<UINT_PTR>(submenu),
+                          menu_label_text(menu.label).c_str());
+        }
+        ::AppendMenuW(self.menu, MF_SEPARATOR, 0, nullptr);
+    }
+    ::AppendMenuW(self.menu, MF_STRING, kCmdExit, L"退出");
 }
 
 // 通知区域图标：只用窗口自己的 HWND 做 Shell 回调的接收者，不另建消息循环、不另设线程。
@@ -1401,6 +1532,8 @@ void show_context_menu_of(WidgetState& self) {
     }
     // 菜单是模态的：弹出前先把悬停提示收掉，免得它盖在菜单上。
     hide_hover_tip_of(self);
+    // 生产端菜单每次弹出前按最新一帧重建：菜单随快照整份替换，不在建窗时冻结。
+    rebuild_context_menu_tail_of(self);
     // 菜单打开时按当前状态回填。
     ::CheckMenuItem(self.menu, kCmdTopmost,
                     MF_BYCOMMAND | (self.preferences.topmost ? MF_CHECKED : MF_UNCHECKED));
@@ -1446,13 +1579,24 @@ void show_context_menu_of(WidgetState& self) {
 
     // 弹出前把这一份文案记一行：菜单是模态的、外面看不见它，出问题时“菜单上到底写的什么”
     // 就只剩这一行证据（离线夹具也靠它核对动态文案与勾选，不必去抓那个抓不住的弹出菜单）。
+    // 生产端菜单整棵树也记进来：`roots` 是根数，`tree` 是 `根(label)[子,…]` 的展开。
+    std::wstring tree;
+    for (std::size_t index = 0; index < self.menus.size(); ++index) {
+        if (index > 0) {
+            tree += L";";
+        }
+        tree += wide_from_utf8(self.menus[index].label);
+        tree += L"[";
+        append_menu_tree_text(self.menus[index].children, tree);
+        tree += L"]";
+    }
     log_format(L"widget: context menu texts: expanded=<%s> hide=<%s> topmost=%s "
-               L"taskbar_component=%s screens=%zu checked=%zu",
+               L"taskbar_component=%s screens=%zu checked=%zu menu_roots=%zu tree=<%s>",
                self.preferences.expanded ? L"切换至精简" : L"切换至详细",
                self.preferences.hidden ? L"显示悬浮窗" : L"隐藏悬浮窗",
                self.preferences.topmost ? L"checked" : L"unchecked",
                self.preferences.taskbar_component ? L"checked" : L"unchecked",
-               self.screen_entries.size(), screen_checked);
+               self.screen_entries.size(), screen_checked, self.menus.size(), tree.c_str());
 
     POINT cursor{};
     ::GetCursorPos(&cursor);
@@ -1546,6 +1690,21 @@ void run_command_of(WidgetState& self, UINT command) {
             }
             break;
         default:
+            if (command >= kCmdProducerBase) {
+                // 生产端菜单的一个叶子：只把（根 id、节点 id、指令原文）转交主进程，
+                // 不解释、不判断、不改写。点当前已打 √ 的项也照发——那有没有用是生产端的事。
+                std::size_t const index = static_cast<std::size_t>(command - kCmdProducerBase);
+                if (index < self.producer_entries.size()) {
+                    WidgetState::ProducerEntry const& entry = self.producer_entries[index];
+                    log_format(L"widget: producer menu item <%s/%s> was chosen", entry.menu_id.c_str(),
+                               entry.node_id.c_str());
+                    if (self.callbacks.menu_command != nullptr) {
+                        self.callbacks.menu_command(self.callbacks.context, entry.menu_id,
+                                                    entry.node_id, entry.command);
+                    }
+                }
+                break;
+            }
             if (command >= kCmdScreenBase) {
                 std::size_t const index = static_cast<std::size_t>(command - kCmdScreenBase);
                 if (index < self.screen_entries.size()) {
@@ -1993,6 +2152,9 @@ void WidgetWindow::apply(Frame const& frame) {
         self.rendered_once = true;
     }
     self.content = reading_from_frame(frame);
+    // 生产端菜单与读数分开走：失败/过期时读数会整体失效，但菜单照旧保留（协议要求这段时间
+    // 菜单仍在、仍可点）。整份替换，不按 id 合并。
+    self.menus = frame.menus;
     self.has_content = !self.content.rows.empty();
     rebuild_lines_of(self);
     relayout_of(self);

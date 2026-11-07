@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -44,12 +45,20 @@ constexpr UINT kMsgQuit = WM_APP + 3;
 // 在那里做网络或磁盘工作会把别人的 UI 线程按 3 秒的预算挂住。
 constexpr UINT kMsgRefreshRequested = WM_APP + 4;
 constexpr UINT kMsgShowRequested = WM_APP + 5;
+// 指令回传的 POST 线程结束：唤醒消息同样**不带指针**，结果在下面的结果槽里。
+constexpr UINT kMsgCommandDone = WM_APP + 6;
 // 心跳：主循环在嵌套模态循环（右键菜单的 TrackPopupMenu）期间跑不到，靠这个定时器把状态机
 // 继续推下去。1 s 只是“模态期间”的兜底粒度；没有模态时主循环自己按精确的到期时刻醒来，
 // 心跳只做一次空转（revision 没变就不发帧，代价可以忽略）。
 constexpr UINT kHeartbeatMs = 1000;
 constexpr unsigned kControlSendTimeoutMs = 3000;
 constexpr unsigned kShutdownJoinMs = 2000;
+// 指令回传（docs/http.md 的「指令回传」）：整次 POST 的墙钟预算 5 秒。
+constexpr long long kCommandTimeoutMs = 5000;
+// 点中之后的短窗口补取（docs/adr 里那条「不做本地乐观翻转」）：最多 3 次，每次间隔 1200 ms。
+// 只比 `menus` 的**结构**，变了就停——消费端仍然不知道哪一项是状态量。
+constexpr int kCommandRefetchAttempts = 3;
+constexpr long long kCommandRefetchDelayMs = 1200;
 // 悬浮窗自己的窗口类名基础部分（与隔离实例的 scope 一起由 scoped_name 展开，见
 // platform/paths.h）。控制窗口用 DeskFeedControl，这里的窗口只有主进程自己用。
 constexpr wchar_t kWidgetWindowClassBase[] = L"DeskFeedWidget";
@@ -395,6 +404,7 @@ FailureKind failure_from_http(HttpFailure failure) {
         case HttpFailure::TooLarge: return FailureKind::TooLarge;
         case HttpFailure::Empty: return FailureKind::Validation;
         case HttpFailure::Aborted: return FailureKind::None;
+        case HttpFailure::Internal: return FailureKind::Internal;
         case HttpFailure::None: return FailureKind::None;
     }
     return FailureKind::Transport;
@@ -407,6 +417,129 @@ FailureKind failure_from_validation(ValidationKind kind) {
         case ValidationKind::Parse: return FailureKind::Parse;
         default: return FailureKind::Validation;
     }
+}
+
+// ---------- 指令回传（POST）----------
+//
+// 一次回传的结果只有一个槽、一条唤醒消息：与取数一样，唤醒消息**不带指针**（主进程线程上
+// 可能有嵌套模态循环，带指针的投递会被 DefWindowProc 静默吞掉）。槽由主进程与线程各持一份
+// shared_ptr，所以主进程收尾时即使线程还没 return，槽也活着。
+
+struct CommandSlot {
+    std::mutex mutex;
+    bool done = false;
+    HttpResult result;
+};
+
+struct CommandSendContext {
+    std::wstring url;
+    std::string body;
+    HttpLimits limits;
+    std::shared_ptr<std::atomic<bool>> abort;
+    std::shared_ptr<CommandSlot> slot;
+    HWND notify = nullptr;
+};
+
+// 指令回传线程：整段压在一条最外层边界里（异常跨出线程就是 std::terminate）。
+DWORD WINAPI command_thread_entry(void* parameter) {
+    std::unique_ptr<CommandSendContext> context(static_cast<CommandSendContext*>(parameter));
+    if (!context || !context->slot) {
+        return 0;
+    }
+    HttpResult result;
+    try {
+        result = http_post(context->url, context->body, context->limits, context->abort.get());
+    } catch (...) {
+        result = HttpResult{};
+        result.failure = HttpFailure::Internal;
+        result.error = "指令回传线程内部异常";
+    }
+    {
+        std::lock_guard<std::mutex> guard(context->slot->mutex);
+        context->slot->result = std::move(result);
+        context->slot->done = true;
+    }
+    if (context->notify != nullptr) {
+        ::PostMessageW(context->notify, kMsgCommandDone, 0, 0);  // 只叫醒，不带指针
+    }
+    return 0;
+}
+
+// 菜单“结构”比较：只看 id 与父子层级。label / checked / enabled / command 一概不比——
+// 消费端不知道哪一项是状态量，补取窗口只需要知道“生产端已经换过菜单了没有”。
+bool menu_nodes_structurally_equal(MenuNode const& left, MenuNode const& right) {
+    if (left.id != right.id || left.children.size() != right.children.size()) {
+        return false;
+    }
+    for (std::size_t index = 0; index < left.children.size(); ++index) {
+        if (!menu_nodes_structurally_equal(left.children[index], right.children[index])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool menus_structurally_equal(std::vector<Menu> const& left, std::vector<Menu> const& right) {
+    if (left.size() != right.size()) {
+        return false;
+    }
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        if (left[index].id != right[index].id ||
+            left[index].children.size() != right[index].children.size()) {
+            return false;
+        }
+        for (std::size_t child = 0; child < left[index].children.size(); ++child) {
+            if (!menu_nodes_structurally_equal(left[index].children[child],
+                                              right[index].children[child])) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// 指令回传的请求体（docs/protocol.md 的「指令回传」）：
+//   {"version":1,"menu":"<菜单根 id>","item":"<被点节点 id>","command":"<原文>"}
+// 消费端不加工 command，只做 JSON 字符串转义——这一层不做任何遮蔽或过滤。
+std::string json_quoted(std::string const& text) {
+    std::string out;
+    out.reserve(text.size() + 2);
+    out.push_back('"');
+    for (unsigned char const ch : text) {
+        switch (ch) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (ch < 0x20) {
+                    static char const hex[] = "0123456789abcdef";
+                    out += "\\u00";
+                    out.push_back(hex[ch >> 4]);
+                    out.push_back(hex[ch & 0x0F]);
+                } else {
+                    out.push_back(static_cast<char>(ch));  // UTF-8 原样透传
+                }
+                break;
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string command_body(std::string const& menu_id, std::string const& item_id,
+                         std::string const& command) {
+    std::string body = "{\"version\":1,\"menu\":";
+    body += json_quoted(menu_id);
+    body += ",\"item\":";
+    body += json_quoted(item_id);
+    body += ",\"command\":";
+    body += json_quoted(command);
+    body += "}";
+    return body;
 }
 
 // View → Frame 的映射只有一份，在 display/frame.h（离线量具与主进程共用同一份实现，
@@ -489,6 +622,20 @@ private:
     // 实现里绝不销毁窗口、绝不重入 apply / show_from_request，也绝不让 SettingsFile 失效。
     void on_widget_refresh();
     void on_widget_quit();
+    // 悬浮窗/托盘菜单里点中一棵生产端菜单的叶子：原样把指令送回去（组装请求体后交给
+    // submit_command）。窗口不解释语义，主进程也不改写 command。
+    void on_widget_menu_command(std::wstring const& menu_id, std::wstring const& node_id,
+                                std::wstring const& command);
+    // 生产端菜单被点中：指令原样 POST 回同一份地址（悬浮窗/托盘菜单与任务栏请求都汇到
+    // 这里）。不解释语义、不加工文本、日志里也不遮蔽。同时最多一条在飞，连点只保留最后一条。
+    void submit_command(std::string const& command);
+    void start_command_send();
+    void on_command_done();
+    // 点中之后的短窗口补取：到点且没有取数在跑时补一次；菜单结构一变就停。
+    void pump_command_refetch(long long now);
+    void schedule_command_refetch(long long now);
+    // 一次补取结束后的结算：结构变了就停，没变就再排一次（最多 kCommandRefetchAttempts 次）。
+    void settle_command_refetch(std::uint64_t job_id, long long now);
     bool on_widget_set_taskbar_component(bool enabled);
     // 悬浮窗「托盘屏幕」子菜单：只读枚举/读配置，以及一次落盘的勾选切换。两项都复用负载
     // 那条统一的屏幕标识（platform/screens.h），不另造一套命名。
@@ -506,6 +653,9 @@ private:
     // 交给 WidgetCallbacks 的普通函数指针（context 就是 this）。
     static void widget_refresh_entry(void* context);
     static void widget_quit_entry(void* context);
+    static void widget_menu_command_entry(void* context, std::wstring const& menu_id,
+                                          std::wstring const& node_id,
+                                          std::wstring const& command);
     static bool widget_set_taskbar_component_entry(void* context, bool enabled);
     static bool widget_list_screens_entry(void* context,
                                           std::vector<widget::WidgetScreenEntry>& screens);
@@ -546,6 +696,23 @@ private:
     std::uint64_t next_job_id_ = 1;
     std::uint64_t active_job_id_ = 0;
     long long fetch_deadline_ms_ = 0;
+
+    // 指令回传（POST）与它之后的短窗口补取。
+    struct CommandSend {
+        HANDLE thread = nullptr;
+        std::shared_ptr<std::atomic<bool>> abort;
+        std::shared_ptr<CommandSlot> slot;
+    };
+    std::vector<CommandSend> command_sends_;
+    // “连点合并”：正在发的时候又点了一条，就只记住最后那一条，发完再发它。
+    std::string pending_command_;
+    bool command_send_active_ = false;
+    int command_refetch_left_ = 0;
+    long long command_refetch_due_ms_ = 0;
+    // 只有我们自己发起的那次补取才消费一次计数（定时取数完成不参与），否则窗口会被
+    // 正常轮询提前用完。
+    std::uint64_t command_refetch_job_ = 0;
+    std::vector<Menu> command_refetch_baseline_;
 
     std::uint64_t source_generation_ = 0;
     std::uint64_t binding_generation_ = 0;
@@ -639,6 +806,18 @@ Master::~Master() {
         }
     }
     jobs_.clear();
+    // 指令回传线程同样要收：POST 也有整次预算与取消，等待上限只是兜底。
+    for (CommandSend& send : command_sends_) {
+        if (send.thread != nullptr) {
+            if (send.abort) {
+                send.abort->store(true);
+            }
+            ::WaitForSingleObject(send.thread, kShutdownJoinMs);
+            ::CloseHandle(send.thread);
+            send.thread = nullptr;
+        }
+    }
+    command_sends_.clear();
     outcomes_->stop_accepting();  // 停止接受新结果；队列本身由 shared_ptr 活到最后一个线程结束
     outcomes_.reset();
 }
@@ -788,6 +967,7 @@ bool Master::start_display_face() {
         callbacks.context = this;
         callbacks.refresh = &Master::widget_refresh_entry;
         callbacks.quit = &Master::widget_quit_entry;
+        callbacks.menu_command = &Master::widget_menu_command_entry;
         callbacks.set_taskbar_component = &Master::widget_set_taskbar_component_entry;
         callbacks.list_screens = &Master::widget_list_screens_entry;
         callbacks.set_screen_enabled = &Master::widget_set_screen_entry;
@@ -847,6 +1027,139 @@ void Master::publish_display_outputs(bool force) {
     }
 }
 
+// ---------- 指令回传：把点中的菜单项送回去 ----------
+//
+// 指令是**用户意图**，不是必须送达的状态（docs/http.md 的「指令回传」）：失败不重试、不排队、
+// 只记本机日志，也不把读数或菜单改成错误态。成功之后才进入短窗口补取。
+
+void Master::submit_command(std::string const& command) {
+    // 基线取“点击那一刻”的菜单结构：补取只需要知道生产端有没有换过菜单。
+    command_refetch_baseline_ = health_.snapshot().menus;
+    if (command_send_active_) {
+        pending_command_ = command;
+        log_line(L"command: 上一条指令还没发完，只记住最后这一条（连续点击合并）");
+        return;
+    }
+    pending_command_ = command;
+    start_command_send();
+}
+
+void Master::start_command_send() {
+    if (pending_command_.empty()) {
+        return;
+    }
+    if (!configured_ || url_.empty()) {
+        log_line(L"command: 没有配置地址，指令不发送");
+        pending_command_.clear();
+        return;
+    }
+    std::string body = std::move(pending_command_);
+    pending_command_.clear();
+
+    CommandSend send;
+    send.abort = std::make_shared<std::atomic<bool>>(false);
+    send.slot = std::make_shared<CommandSlot>();
+    auto* context = new CommandSendContext();
+    context->url = url_;
+    context->body = body;
+    context->limits = HttpLimits{kMaxBodyBytes, kMaxRedirects, kCommandTimeoutMs};
+    context->abort = send.abort;
+    context->slot = send.slot;
+    context->notify = server_.window();
+
+    HANDLE const thread = ::CreateThread(nullptr, 0, &command_thread_entry, context, 0, nullptr);
+    if (thread == nullptr) {
+        delete context;
+        log_format(L"command: 创建回传线程失败：%s", last_error_text().c_str());
+        return;  // 不重试、不排队
+    }
+    send.thread = thread;
+    command_sends_.push_back(std::move(send));
+    command_send_active_ = true;
+    // 指令正文原样记录（不遮蔽）：判断“什么算敏感”是生产端的事，日志层不做这个决定。
+    log_format(L"command: 发出指令（%zu 字节，地址 %s）：%s", body.size(), redact(url_).c_str(),
+               wide_from_utf8(body).c_str());
+}
+
+void Master::on_command_done() {
+    for (auto it = command_sends_.begin(); it != command_sends_.end();) {
+        bool done = false;
+        HttpResult result;
+        {
+            std::lock_guard<std::mutex> guard(it->slot->mutex);
+            done = it->slot->done;
+            result = it->slot->result;
+        }
+        if (!done) {
+            ++it;
+            continue;
+        }
+        if (it->thread != nullptr) {
+            ::CloseHandle(it->thread);
+            it->thread = nullptr;
+        }
+        it = command_sends_.erase(it);
+        command_send_active_ = false;
+        if (result.ok) {
+            log_format(L"command: 生产端接受了指令（HTTP %ld）", result.status);
+            schedule_command_refetch(monotonic_ms());
+        } else {
+            log_format(L"command: 指令没有送达（%s）：%s",
+                       wide_from_utf8(http_failure_name(result.failure)).c_str(),
+                       wide_from_utf8(result.error).c_str());
+        }
+    }
+    // 连点合并：发完这一条再来一条待发的。
+    if (!command_send_active_ && !pending_command_.empty()) {
+        start_command_send();
+    }
+}
+
+void Master::schedule_command_refetch(long long now) {
+    command_refetch_left_ = kCommandRefetchAttempts;
+    command_refetch_due_ms_ = now + kCommandRefetchDelayMs;
+    command_refetch_job_ = 0;
+    log_format(L"command: %lld ms 后开始短窗口补取（最多 %d 次，菜单结构一变就停）",
+               kCommandRefetchDelayMs, kCommandRefetchAttempts);
+}
+
+void Master::pump_command_refetch(long long now) {
+    if (command_refetch_left_ <= 0 || now < command_refetch_due_ms_) {
+        return;
+    }
+    // 已经有一次取数在跑：等它结束（或到墙钟截止）之后再来，绝不并开第二条。
+    if (!configured_ || active_job_id_ != 0) {
+        return;
+    }
+    start_job();
+    command_refetch_job_ = active_job_id_;
+    // 结算在 on_fetch_done 里；先把到期时间推后，免得结算之前每一轮都再补一次。
+    command_refetch_due_ms_ = now + kCommandRefetchDelayMs;
+    log_line(L"command: 补取一次（看生产端有没有换过菜单）");
+}
+
+void Master::settle_command_refetch(std::uint64_t job_id, long long now) {
+    if (command_refetch_job_ == 0 || job_id != command_refetch_job_) {
+        return;  // 定时取数的结果不参与补取结算
+    }
+    command_refetch_job_ = 0;
+    bool const changed =
+        !menus_structurally_equal(command_refetch_baseline_, health_.snapshot().menus);
+    if (changed) {
+        command_refetch_left_ = 0;
+        log_line(L"command: 补取已看到菜单结构变化，停止补取");
+        return;
+    }
+    if (command_refetch_left_ > 0) {
+        --command_refetch_left_;
+    }
+    if (command_refetch_left_ > 0) {
+        command_refetch_due_ms_ = now + kCommandRefetchDelayMs;
+    } else {
+        log_line(L"command: 补取窗口结束，菜单结构没有变化");
+    }
+}
+
 // ---------- 悬浮窗交回来的动作 ----------
 //
 // 它们都在主进程这条线程上被窗口**同步**调用（见 widget/window.h 的契约），所以：
@@ -865,6 +1178,21 @@ void Master::on_widget_refresh() {
     // 只投递一条消息：这里还在窗口过程里，而取数要开线程。真正的取数在主循环里做，
     // 而且它**不改地址、不改调度配置、不重绑**。
     ::PostMessageW(server_.window(), kMsgRefreshRequested, 0, 0);
+}
+
+void Master::widget_menu_command_entry(void* context, std::wstring const& menu_id,
+                                       std::wstring const& node_id,
+                                       std::wstring const& command) {
+    if (auto* self = static_cast<Master*>(context)) {
+        self->on_widget_menu_command(menu_id, node_id, command);
+    }
+}
+
+void Master::on_widget_menu_command(std::wstring const& menu_id, std::wstring const& node_id,
+                                    std::wstring const& command) {
+    // 这里也在窗口过程里：只组装请求体并开线程；网络动作在 submit_command 里异步进行。
+    submit_command(command_body(utf8_from_wide(menu_id), utf8_from_wide(node_id),
+                                utf8_from_wide(command)));
 }
 
 void Master::widget_quit_entry(void* context) {
@@ -1434,6 +1762,7 @@ void Master::on_fetch_done(std::unique_ptr<FetchOutcome> outcome) {
         scheduler_.on_result(true, now);
         log_format(L"fetch: 成功，%zu 条%s", outcome->snapshot.items.size(),
                    outcome->snapshot.has_expires_at ? L"，带到期时间" : L"");
+        settle_command_refetch(outcome->job_id, now);
         return;
     }
 
@@ -1453,6 +1782,8 @@ void Master::on_fetch_done(std::unique_ptr<FetchOutcome> outcome) {
     scheduler_.on_result(false, now);
     log_format(L"fetch: 失败（%s）：%s", wide_from_utf8(failure_kind_name(kind)).c_str(),
                wide_from_utf8(reason).c_str());
+    // 补取失败也照样结算：消耗一次计数并在窗口内再试，别让一次失败把窗口卡死。
+    settle_command_refetch(outcome->job_id, now);
 }
 
 void Master::on_binding_exit(std::uint64_t generation) {
@@ -1532,6 +1863,22 @@ void Master::shutdown() {
         }
     }
     jobs_.clear();
+    // 指令回传线程：先置取消，再按上限等它退出；超时只记日志，不阻塞退出。
+    for (CommandSend& send : command_sends_) {
+        if (send.abort) {
+            send.abort->store(true);
+        }
+    }
+    for (CommandSend& send : command_sends_) {
+        if (send.thread != nullptr) {
+            if (::WaitForSingleObject(send.thread, kShutdownJoinMs) != WAIT_OBJECT_0) {
+                log_line(L"deskfeed: 指令回传线程未在预算内退出，放弃等待");
+            }
+            ::CloseHandle(send.thread);
+            send.thread = nullptr;
+        }
+    }
+    command_sends_.clear();
     // 线程都收完了（或已经放弃等待）：停止接受新结果。队列对象本身由 shared_ptr 活着——
     // 万一还有线程没真正 return，它手里那份所有权会让队列与锁继续有效，直到它自己结束。
     // 绝不在还有线程可能碰它的时候销毁队列。
@@ -1752,6 +2099,12 @@ bool Master::on_window_message(UINT message, WPARAM wparam, LPARAM lparam) {
             // 悬浮窗可显示，请求到此为止（不建窗口、不注入）。
             show_requested_ = true;
             return true;
+        case kMsgCommandDone:
+            // 指令回传线程结束：结果在槽里，出队结算（这条消息同样不带指针）。
+            (void)wparam;
+            (void)lparam;
+            on_command_done();
+            return true;
         default:
             break;
     }
@@ -1821,6 +2174,9 @@ void Master::pump(bool from_modal_dispatch) {
         live_jobs < kMaxLiveFetches && jobs_.size() < kMaxFetchJobs) {
         start_job();
     }
+
+    // 指令回传成功之后的短窗口补取：只在没有取数在跑时补一次，不改变轮询节奏。
+    pump_command_refetch(now);
 
     if (show_requested_) {
         show_requested_ = false;

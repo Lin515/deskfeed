@@ -58,6 +58,11 @@ struct WidgetScreenEntry {
 struct WidgetCallbacks {
     // 菜单「刷新」：请求主进程立刻取一次数。**不得**改地址、调度配置或绑定。
     void (*refresh)(void* context) = nullptr;
+    // 生产端菜单里点中一个叶子：把（菜单根 id、节点 id、指令原文）原样交回主进程，由主进程
+    // POST 出去。窗口不解释语义、不判断点了有没有用，也不改写指令文本。
+    // 与其它回调同一套契约：不得销毁窗口、不得重入 apply。
+    void (*menu_command)(void* context, std::wstring const& menu_id,
+                         std::wstring const& node_id, std::wstring const& command) = nullptr;
     // 菜单「退出」/ Alt+F4：正常退出。窗口自己不会重生，也不负责让主进程重生。
     // 实现里请**只投递一个退出请求**（例如 PostMessage 一条消息），不要在这个回调里同步销毁
     // 窗口：那会在窗口过程还压在栈上的时候把窗口对象拆掉。

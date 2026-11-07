@@ -311,6 +311,7 @@ char const* http_failure_name(HttpFailure failure) {
         case HttpFailure::TooLarge: return "too-large";
         case HttpFailure::Empty: return "empty";
         case HttpFailure::Aborted: return "aborted";
+        case HttpFailure::Internal: return "internal";
     }
     return "unknown";
 }

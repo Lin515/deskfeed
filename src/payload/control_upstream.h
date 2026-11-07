@@ -26,4 +26,10 @@ bool control_request_set_screens(std::wstring const& scope,
                                  std::vector<std::wstring> const& screen_ids, unsigned timeout_ms,
                                  std::string& error);
 
+// 生产端菜单被点中：把（菜单根 id、节点 id、指令原文）原样交给主进程，由主进程 POST 回生产端。
+// 负载这一侧不解释语义、不改写指令，也不碰网络。
+bool control_request_menu_command(std::wstring const& scope, std::wstring const& menu_id,
+                                  std::wstring const& node_id, std::wstring const& command,
+                                  unsigned timeout_ms, std::string& error);
+
 }  // namespace deskfeed::payload

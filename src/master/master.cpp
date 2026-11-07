@@ -49,6 +49,8 @@ constexpr UINT kMsgRefreshRequested = WM_APP + 4;
 constexpr UINT kMsgShowRequested = WM_APP + 5;
 // 指令回传的 POST 线程结束：唤醒消息同样**不带指针**，结果在下面的结果槽里。
 constexpr UINT kMsgCommandDone = WM_APP + 6;
+// 任务栏菜单点中了一个生产端叶子：控制通道只把三样东西排进队列，主循环再取出来发。
+constexpr UINT kMsgMenuCommand = WM_APP + 7;
 // 心跳：主循环在嵌套模态循环（右键菜单的 TrackPopupMenu）期间跑不到，靠这个定时器把状态机
 // 继续推下去。1 s 只是“模态期间”的兜底粒度；没有模态时主循环自己按精确的到期时刻醒来，
 // 心跳只做一次空转（revision 没变就不发帧，代价可以忽略）。
@@ -61,6 +63,8 @@ constexpr long long kCommandTimeoutMs = 5000;
 // 只比 `menus` 的**结构**，变了就停——消费端仍然不知道哪一项是状态量。
 constexpr int kCommandRefetchAttempts = 3;
 constexpr long long kCommandRefetchDelayMs = 1200;
+// 任务栏菜单连点时待发队列的上限：满了丢最旧的（保留最新的意图）。
+constexpr std::size_t kMaxPendingMenuCommands = 8;
 // 悬浮窗自己的窗口类名基础部分（与隔离实例的 scope 一起由 scoped_name 展开，见
 // platform/paths.h）。控制窗口用 DeskFeedControl，这里的窗口只有主进程自己用。
 constexpr wchar_t kWidgetWindowClassBase[] = L"DeskFeedWidget";
@@ -719,6 +723,9 @@ private:
     // 正常轮询提前用完。
     std::uint64_t command_refetch_job_ = 0;
     std::vector<Menu> command_refetch_baseline_;
+    // 任务栏菜单点中的生产端叶子：控制通道只入队（窗口过程不做网络/等待），主循环再发。
+    std::mutex pending_menu_commands_mutex_;
+    std::vector<std::vector<std::string>> pending_menu_commands_;
 
     std::uint64_t source_generation_ = 0;
     std::uint64_t binding_generation_ = 0;
@@ -1517,6 +1524,44 @@ ControlReply Master::on_control(ControlRequest const& request) {
         return ControlReply::Accepted;
     }
 
+    // 生产端菜单的一次点击：args 固定三项（菜单根 id、被点节点 id、指令原文）。这里只做
+    // 长度校验与入队（窗口过程不做网络、不等待），真正的 POST 在主循环里发。
+    if (request.op == ControlOp::MenuCommand) {
+        if (request.args.size() != 3) {
+            log_line(L"control: 菜单指令参数个数不对，拒绝");
+            return ControlReply::BadRequest;
+        }
+        std::vector<std::string> entry;
+        entry.reserve(3);
+        for (std::size_t index = 0; index < request.args.size(); ++index) {
+            std::string const utf8 = utf8_from_wide(request.args[index]);
+            std::size_t const limit = index == 2 ? kMaxCommandBytes : kMaxIdBytes;
+            if (utf8.empty() && index != 2) {
+                log_line(L"control: 菜单指令里的 id 为空，拒绝");
+                return ControlReply::BadRequest;
+            }
+            if (utf8.size() > limit) {
+                log_line(L"control: 菜单指令的字段超过协议上限，拒绝");
+                return ControlReply::BadRequest;
+            }
+            entry.push_back(utf8);
+        }
+        {
+            std::lock_guard<std::mutex> guard(pending_menu_commands_mutex_);
+            if (pending_menu_commands_.size() >= kMaxPendingMenuCommands) {
+                // 连点合并：丢掉最旧的一条，保留最新的意图。
+                pending_menu_commands_.erase(pending_menu_commands_.begin());
+            }
+            pending_menu_commands_.push_back(std::move(entry));
+        }
+        if (!::PostMessageW(server_.window(), kMsgMenuCommand, 0, 0)) {
+            log_line(L"control: 菜单指令入队后唤醒失败");
+            return ControlReply::Rejected;
+        }
+        log_format(L"control: 菜单指令已入队（来自 pid %lu）", request.sender_pid);
+        return ControlReply::Accepted;
+    }
+
     Command command;
     std::wstring error;
     if (!command_parse(request.args, command, error)) {
@@ -2138,6 +2183,21 @@ bool Master::on_window_message(UINT message, WPARAM wparam, LPARAM lparam) {
             (void)lparam;
             on_command_done();
             return true;
+        case kMsgMenuCommand: {
+            // 任务栏菜单点中的生产端叶子：把队列里的（根 id、节点 id、指令）逐条发出去。
+            std::vector<std::vector<std::string>> queued;
+            {
+                std::lock_guard<std::mutex> guard(pending_menu_commands_mutex_);
+                queued.swap(pending_menu_commands_);
+            }
+            for (std::vector<std::string> const& entry : queued) {
+                if (entry.size() != 3) {
+                    continue;
+                }
+                submit_command(command_body(entry[0], entry[1], entry[2]));
+            }
+            return true;
+        }
         default:
             break;
     }

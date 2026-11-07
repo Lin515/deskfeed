@@ -355,6 +355,8 @@ void apply_frame_screen_config(Frame const& frame) {
         screens.push_back(deskfeed::wide_from_utf8(screen));
     }
     taskbar_xaml_set_screen_config(frame.screens_configured, screens);
+    // 生产端菜单与屏幕配置一起更新：右键菜单每次弹出前按这一份重建。
+    taskbar_xaml_set_menus(frame.menus);
 }
 
 void payload_run_core(HINSTANCE module_instance, std::wstring const& scope) {

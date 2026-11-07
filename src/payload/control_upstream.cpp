@@ -73,4 +73,10 @@ bool control_request_set_screens(std::wstring const& scope,
     return send_op(scope, ControlOp::SetScreens, screen_ids, timeout_ms, error);
 }
 
+bool control_request_menu_command(std::wstring const& scope, std::wstring const& menu_id,
+                                  std::wstring const& node_id, std::wstring const& command,
+                                  unsigned timeout_ms, std::string& error) {
+    return send_op(scope, ControlOp::MenuCommand, {menu_id, node_id, command}, timeout_ms, error);
+}
+
 }  // namespace deskfeed::payload

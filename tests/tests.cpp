@@ -821,6 +821,19 @@ TEST(control_roundtrip) {
     CHECK(decoded.op == ControlOp::SetScreens);
     CHECK_EQ(decoded.args.size(), static_cast<std::size_t>(2));
     CHECK_EQ(decoded.args[1], std::wstring(L"\\\\?\\DISPLAY#B#2"));
+
+    // 生产端菜单的一次点击：三参数原样往返（根 id、节点 id、指令原文），指令里的符号不许被改写。
+    ControlRequest command;
+    command.op = ControlOp::MenuCommand;
+    command.sender_pid = 77;
+    command.args = {L"gpt-accounts", L"gpt-acc-2", L"Switch GPT acc_91c2 \"quoted\" & more"};
+    std::string command_error;
+    CHECK(control_decode(control_encode(command), decoded, command_error));
+    CHECK(decoded.op == ControlOp::MenuCommand);
+    CHECK_EQ(decoded.args.size(), static_cast<std::size_t>(3));
+    CHECK_EQ(decoded.args[0], std::wstring(L"gpt-accounts"));
+    CHECK_EQ(decoded.args[1], std::wstring(L"gpt-acc-2"));
+    CHECK_EQ(decoded.args[2], std::wstring(L"Switch GPT acc_91c2 \"quoted\" & more"));
 }
 
 TEST(control_rejects_corrupt_payloads) {

@@ -22,6 +22,10 @@ void action_worker_post_refresh();
 void action_worker_post_show_widget();
 // 合并到“最新一份完整启用集合”：托盘菜单一次只切一块，随后到达的集合覆盖尚未发出的那一份。
 void action_worker_post_screens(std::vector<std::wstring> screens);
+// 生产端菜单的一次点击：合并到“最新一条待发指令”（连点时中间那些直接丢掉，只发最后一条）。
+// 负载只把三样东西转交主进程，不解释语义、不改写指令、不碰网络。
+void action_worker_post_menu_command(std::wstring menu_id, std::wstring node_id,
+                                     std::wstring command);
 
 // 收尾。返回 true 表示工作线程已经终止（模块可以卸载）；false 表示有界时间内没退出，
 // 调用方必须保留模块、不得报告可卸载。

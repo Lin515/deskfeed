@@ -199,6 +199,8 @@ struct MenuScreenEntry {
 };
 std::mutex g_menu_model_mutex;
 std::vector<MenuScreenEntry> g_menu_model;
+// 生产端菜单（显示帧 v3）：整份替换，与屏幕表共用同一把锁。
+std::vector<deskfeed::Menu> g_menu_producer_menus;
 
 #ifdef DESKFEED_PAYLOAD_PROBE_BUILD
 // 自测宿主登记的本进程托盘目标（见 taskbar_xaml.h 的 `taskbar_xaml_probe_set_tray_override`）。
@@ -666,10 +668,22 @@ constexpr wchar_t kMenuOwnerClass[] = L"DeskFeedReadingMenuOwner";
 constexpr unsigned kMenuRefreshId = 1;
 constexpr unsigned kMenuShowWidgetId = 2;
 constexpr unsigned kMenuScreenBase = 100;
+// 生产端菜单叶子的命令号从 10000 起，按每次弹出时的展开顺序编号（与 g_active_producer_entries
+// 对齐）。这里只是窗口内部编号，不经过任何协议。
+constexpr unsigned kMenuProducerBase = 10000;
 
 // 当前这次弹出用的屏幕快照（由 start_menu 从 g_menu_model 复制）。菜单线程与收菜单都只通过
 // g_menu_mutex 访问它。
 std::vector<MenuScreenEntry> g_active_menu_entries;
+// 当前这次弹出用的生产端菜单（同样在 start_menu 里复制一份）。
+std::vector<deskfeed::Menu> g_active_menu_menus;
+// 一个生产端叶子：命令号（kMenuProducerBase + 下标）→ 点中时要交回主进程的三样东西。
+struct ProducerMenuEntry {
+    std::wstring menu_id;
+    std::wstring node_id;
+    std::wstring command;
+};
+std::vector<ProducerMenuEntry> g_active_producer_entries;
 
 DWORD WINAPI menu_thread_entry(LPVOID parameter);
 
@@ -685,11 +699,61 @@ void reap_menu_threads_locked() {
     }
 }
 
+// 生产端文本是纯文本：`&` 在 Win32 菜单里是助记符前缀，必须写成 `&&` 才能原样显示。
+std::wstring menu_label(std::string const& utf8) {
+    std::wstring const text = to_wide(utf8);
+    std::wstring escaped;
+    escaped.reserve(text.size());
+    for (wchar_t const character : text) {
+        if (character == L'&') {
+            escaped.push_back(L'&');
+        }
+        escaped.push_back(character);
+    }
+    return escaped;
+}
+
+// 递归铺一棵生产端菜单：分组展开成子菜单，叶子记下（根 id、节点 id、指令）并分配命令号。
+// 调用方必须持有 g_menu_mutex（只在菜单线程里跑）。
+void append_producer_node(HMENU parent, deskfeed::MenuNode const& node,
+                          std::wstring const& menu_id) {
+    if (!node.children.empty()) {
+        HMENU const submenu = ::CreatePopupMenu();
+        if (submenu == nullptr) {
+            return;
+        }
+        for (deskfeed::MenuNode const& child : node.children) {
+            append_producer_node(submenu, child, menu_id);
+        }
+        UINT const flags = MF_POPUP | (node.enabled ? 0u : static_cast<UINT>(MF_GRAYED));
+        ::AppendMenuW(parent, flags, reinterpret_cast<UINT_PTR>(submenu),
+                      menu_label(node.label).c_str());
+        return;
+    }
+    unsigned const command =
+        kMenuProducerBase + static_cast<unsigned>(g_active_producer_entries.size());
+    UINT flags = MF_STRING;
+    if (node.checked) {
+        flags |= MF_CHECKED;
+    }
+    if (!node.enabled) {
+        flags |= MF_GRAYED;
+    }
+    ::AppendMenuW(parent, flags, command, menu_label(node.label).c_str());
+    ProducerMenuEntry entry;
+    entry.menu_id = menu_id;
+    entry.node_id = to_wide(node.id);
+    entry.command = to_wide(node.command);
+    g_active_producer_entries.push_back(std::move(entry));
+}
+
 void start_menu(int x, int y) {
     std::vector<MenuScreenEntry> entries;
+    std::vector<deskfeed::Menu> producer_menus;
     {
         std::lock_guard<std::mutex> guard(g_menu_model_mutex);
         entries = g_menu_model;
+        producer_menus = g_menu_producer_menus;
     }
     std::lock_guard<std::mutex> guard(g_menu_mutex);
     reap_menu_threads_locked();
@@ -700,6 +764,8 @@ void start_menu(int x, int y) {
     }
     g_menu_running = true;
     g_active_menu_entries = std::move(entries);
+    g_active_menu_menus = std::move(producer_menus);
+    g_active_producer_entries.clear();
     HANDLE const thread = ::CreateThread(
         nullptr, 0, menu_thread_entry,
         reinterpret_cast<LPVOID>(static_cast<INT_PTR>((static_cast<long long>(y) << 32) |
@@ -708,6 +774,8 @@ void start_menu(int x, int y) {
     if (thread == nullptr) {
         g_menu_running = false;
         g_active_menu_entries.clear();
+        g_active_menu_menus.clear();
+        g_active_producer_entries.clear();
         log_format(L"cannot start the menu thread: %s", last_error_text().c_str());
         return;
     }
@@ -739,6 +807,22 @@ DWORD WINAPI menu_thread_entry(LPVOID parameter) {
         HMENU const menu = ::CreatePopupMenu();
         ::AppendMenuW(menu, MF_STRING, kMenuRefreshId, L"立即刷新读数");
         ::AppendMenuW(menu, MF_STRING, kMenuShowWidgetId, L"打开桌面悬浮窗");
+        // 两项之后：分隔线 + 生产端菜单（多个根按快照顺序）。没有菜单时连分隔线一起不出现。
+        if (!g_active_menu_menus.empty()) {
+            ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            for (deskfeed::Menu const& producer : g_active_menu_menus) {
+                HMENU const submenu = ::CreatePopupMenu();
+                if (submenu == nullptr) {
+                    continue;
+                }
+                std::wstring const menu_id = to_wide(producer.id);
+                for (deskfeed::MenuNode const& node : producer.children) {
+                    append_producer_node(submenu, node, menu_id);
+                }
+                ::AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(submenu),
+                              menu_label(producer.label).c_str());
+            }
+        }
         std::vector<MenuScreenEntry> const entries = g_active_menu_entries;
         if (!entries.empty()) {
             ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -763,6 +847,15 @@ DWORD WINAPI menu_thread_entry(LPVOID parameter) {
             action_worker_post_refresh();
         } else if (chosen == kMenuShowWidgetId) {
             action_worker_post_show_widget();
+        } else if (chosen >= kMenuProducerBase &&
+                   static_cast<std::size_t>(chosen - kMenuProducerBase) <
+                       g_active_producer_entries.size()) {
+            // 生产端菜单的一个叶子：只把三样东西交给主进程，由它 POST 出去。
+            std::size_t const index = static_cast<std::size_t>(chosen - kMenuProducerBase);
+            ProducerMenuEntry const& entry = g_active_producer_entries[index];
+            log_format(L"menu: producer item <%s/%s> chosen", entry.menu_id.c_str(),
+                       entry.node_id.c_str());
+            action_worker_post_menu_command(entry.menu_id, entry.node_id, entry.command);
         } else if (chosen >= kMenuScreenBase &&
                    chosen - kMenuScreenBase < entries.size()) {
             // 菜单只改**启用集合**：把所有条目的当前勾复制一份，翻转被点的那一项，整份发给主进程。
@@ -790,6 +883,8 @@ DWORD WINAPI menu_thread_entry(LPVOID parameter) {
         g_menu_owner = nullptr;
         g_menu_running = false;
         g_active_menu_entries.clear();
+        g_active_menu_menus.clear();
+        g_active_producer_entries.clear();
     }
     return 0;
 }
@@ -1970,6 +2065,11 @@ void taskbar_xaml_set_screen_config(bool configured, std::vector<std::wstring> c
     std::lock_guard<std::mutex> guard(g_screen_config_mutex);
     g_screens_configured = configured;
     g_enabled_screens = screens;
+}
+
+void taskbar_xaml_set_menus(std::vector<deskfeed::Menu> const& menus) {
+    std::lock_guard<std::mutex> guard(g_menu_model_mutex);
+    g_menu_producer_menus = menus;
 }
 
 bool taskbar_xaml_detach(unsigned timeout_ms, std::wstring& detail) {

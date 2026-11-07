@@ -38,6 +38,11 @@ bool taskbar_xaml_request_update(deskfeed::ReadingContent const& content);
 // 协调（增删各屏的块），绝不重新连接 XAML 诊断、也绝不重新走查。
 void taskbar_xaml_set_screen_config(bool configured, std::vector<std::wstring> const& screens);
 
+// 主进程发布的生产端菜单（显示帧 v3）：整份替换，右键菜单**每次弹出前**按它重建。
+// 负载只画与转发（点中一项时把根 id、节点 id、指令原文交给主进程），不解释语义、不碰网络。
+// 取数失败/过期期间帧里仍然带着上一份菜单，所以这里不需要区分“有没有读数”。
+void taskbar_xaml_set_menus(std::vector<deskfeed::Menu> const& menus);
+
 // 拆除：摘块 → 收悬停与菜单 → 退休钩子（等静止证明）。返回 false 表示**有一条证明没拿到**，
 // 调用方必须保留模块、不得报告可卸载；detail 写明原因。
 bool taskbar_xaml_detach(unsigned timeout_ms, std::wstring& detail);

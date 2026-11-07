@@ -53,7 +53,8 @@ bool control_decode(std::string_view bytes, ControlRequest& out, std::string& er
         op != static_cast<std::uint32_t>(ControlOp::Inspect) &&
         op != static_cast<std::uint32_t>(ControlOp::Refresh) &&
         op != static_cast<std::uint32_t>(ControlOp::ShowWidget) &&
-        op != static_cast<std::uint32_t>(ControlOp::SetScreens)) {
+        op != static_cast<std::uint32_t>(ControlOp::SetScreens) &&
+        op != static_cast<std::uint32_t>(ControlOp::MenuCommand)) {
         error = "control op unknown";
         return false;
     }

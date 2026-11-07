@@ -45,6 +45,9 @@ enum class ControlOp : std::uint32_t {
     // 负载据此增删各屏幕上的块。**退化（某屏幕不可用而落到主屏）不会发这个动作**，
     // 所以它永远不会改写配置。
     SetScreens = 5,
+    // 生产端菜单的一次点击：args 固定三项——菜单根 id、被点节点 id、指令原文。
+    // 负载只转交这三样东西（不做网络、不解释语义、不改写指令），由主进程 POST 回生产端。
+    MenuCommand = 6,
 };
 
 enum class ControlReply : std::intptr_t {

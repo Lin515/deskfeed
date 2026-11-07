@@ -28,6 +28,9 @@ std::atomic<bool> g_pending_show{false};
 std::atomic<bool> g_pending_screens_ready{false};
 // 与 g_scope 同一把锁：post_screens 写、工作线程取走。
 std::vector<std::wstring> g_pending_screens;
+// 生产端菜单点击：只保留最新一条（连点时中间那些丢掉），与 g_scope 同一把锁。
+std::vector<std::wstring> g_pending_menu_command;
+std::atomic<bool> g_pending_menu_ready{false};
 std::atomic<bool> g_running{false};
 #ifdef DESKFEED_PAYLOAD_PROBE_BUILD
 // 见头文件：只让**自测**构建能确定性地制造"线程在期限内没退出"这个真实场景。
@@ -71,6 +74,21 @@ void send_screens(std::wstring const& scope, std::vector<std::wstring> const& sc
     }
 }
 
+void send_menu_command(std::wstring const& scope, std::vector<std::wstring> const& entry) {
+    try {
+        if (entry.size() != 3) {
+            return;
+        }
+        std::string error;
+        if (control_request_menu_command(scope, entry[0], entry[1], entry[2], 1500, error)) {
+            log_line(L"producer menu command handed to the master");
+        } else {
+            log_format(L"producer menu command was not delivered: %S", error.c_str());
+        }
+    } catch (...) {
+    }
+}
+
 DWORD WINAPI worker_entry(LPVOID) {
     g_running.store(true);
     // 整条线程入口都在 C++ 边界里：作用域字符串的拷贝、发送里的任何分配都可能抛，异常穿出
@@ -91,7 +109,9 @@ DWORD WINAPI worker_entry(LPVOID) {
             // 作用域在锁里拷一份：发送期间 start/stop 可能改写 g_scope。
             std::wstring scope;
             std::vector<std::wstring> screens;
+            std::vector<std::wstring> menu_command;
             bool send_screens_now = false;
+            bool send_menu_now = false;
             {
                 std::lock_guard<std::mutex> guard(g_mutex);
                 scope = g_scope;
@@ -99,6 +119,11 @@ DWORD WINAPI worker_entry(LPVOID) {
                     screens = g_pending_screens;
                     g_pending_screens.clear();
                     send_screens_now = true;
+                }
+                if (g_pending_menu_ready.exchange(false)) {
+                    menu_command = g_pending_menu_command;
+                    g_pending_menu_command.clear();
+                    send_menu_now = true;
                 }
             }
             // 合并后的两类请求各发一次；发送期间的重复请求会落在标志位上，下一轮再发。
@@ -110,6 +135,9 @@ DWORD WINAPI worker_entry(LPVOID) {
             }
             if (send_screens_now) {
                 send_screens(scope, screens);
+            }
+            if (send_menu_now) {
+                send_menu_command(scope, menu_command);
             }
         }
     } catch (...) {
@@ -144,6 +172,8 @@ bool action_worker_start(std::wstring const& scope, std::wstring& error) {
     g_pending_show.store(false);
     g_pending_screens_ready.store(false);
     g_pending_screens.clear();
+    g_pending_menu_command.clear();
+    g_pending_menu_ready.store(false);
     g_thread = ::CreateThread(nullptr, 0, worker_entry, nullptr, 0, &g_thread_id);
     if (g_thread == nullptr) {
         error = L"建立动作工作线程失败";
@@ -181,6 +211,20 @@ void action_worker_post_screens(std::vector<std::wstring> screens) {
     }
     g_pending_screens = std::move(screens);
     g_pending_screens_ready.store(true);
+    ::SetEvent(g_wake);
+}
+
+void action_worker_post_menu_command(std::wstring menu_id, std::wstring node_id,
+                                     std::wstring command) {
+    std::lock_guard<std::mutex> guard(g_mutex);
+    if (g_thread == nullptr || g_quit.load()) {
+        return;
+    }
+    g_pending_menu_command.clear();
+    g_pending_menu_command.push_back(std::move(menu_id));
+    g_pending_menu_command.push_back(std::move(node_id));
+    g_pending_menu_command.push_back(std::move(command));
+    g_pending_menu_ready.store(true);
     ::SetEvent(g_wake);
 }
 

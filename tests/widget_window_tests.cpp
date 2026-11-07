@@ -49,6 +49,7 @@ constexpr UINT kCmdTaskbarComponent = 3;
 constexpr UINT kCmdHide = 4;
 constexpr UINT kCmdExit = 5;
 constexpr UINT kCmdTopmost = 6;
+constexpr UINT kCmdOpenLog = 7;
 
 constexpr wchar_t kTestClass[] = L"DeskFeedWidgetGateWindow";
 
@@ -68,6 +69,8 @@ struct Recorder {
     std::wstring menu_id;
     std::wstring node_id;
     std::wstring command;
+    // 「打开日志」只递一次委托，不碰磁盘。
+    int open_log = 0;
 };
 
 void on_refresh(void* context) { static_cast<Recorder*>(context)->refresh += 1; }
@@ -80,6 +83,7 @@ void on_menu_command(void* context, std::wstring const& menu_id, std::wstring co
     recorder->node_id = node_id;
     recorder->command = command;
 }
+void on_open_log(void* context) { static_cast<Recorder*>(context)->open_log += 1; }
 bool on_taskbar(void* context, bool enabled) {
     Recorder* recorder = static_cast<Recorder*>(context);
     recorder->taskbar_calls += 1;
@@ -110,6 +114,7 @@ deskfeed::widget::WidgetCallbacks callbacks_for(Recorder& recorder) {
     callbacks.set_taskbar_component = &on_taskbar;
     callbacks.save_preferences = &on_save;
     callbacks.menu_command = &on_menu_command;
+    callbacks.open_log = &on_open_log;
     callbacks.context = &recorder;
     return callbacks;
 }
@@ -1129,6 +1134,7 @@ struct MenuGateState {
     std::wstring menu_command_id;
     std::wstring menu_command_node;
     std::wstring menu_command_text;
+    int open_log_calls = 0;
 };
 
 MenuGateState* g_menu_gate = nullptr;
@@ -1297,6 +1303,9 @@ DWORD WINAPI menu_gate_thread(void* param) {
             state->menu_command_id = recorder.menu_id;
             state->menu_command_node = recorder.node_id;
             state->menu_command_text = recorder.command;
+            // 「打开日志」：窗口只递一次委托给主进程，自己不碰磁盘、不自己拼路径。
+            ::SendMessageW(state->widget, WM_COMMAND, kCmdOpenLog, 0);
+            state->open_log_calls = recorder.open_log;
         }
     }
     window.destroy();  // 偏好最后一次落盘也走这里；回调上下文必须活到它返回之后
@@ -1389,6 +1398,7 @@ void test_context_menu_stays_above_the_widget_through_the_topmost_guard() {
           "the forwarded node id is the producer's own id");
     check(state.menu_command_text == std::wstring(L"Switch GPT acc-1"),
           "the forwarded command is the producer's text, verbatim");
+    check(state.open_log_calls == 1, "the open-log item delegates once to the master");
 
     deskfeed::log_close();
     // 全部判据都是 ASCII 子串（日志行首只有时间戳与线程号），不需要解码 UTF-8。

@@ -1,6 +1,8 @@
 #include "master/master.h"
 
 #include <windows.h>
+// ShellExecuteW：「打开日志」用系统默认程序打开日志文件/目录。
+#include <shellapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -626,6 +628,9 @@ private:
     // submit_command）。窗口不解释语义，主进程也不改写 command。
     void on_widget_menu_command(std::wstring const& menu_id, std::wstring const& node_id,
                                 std::wstring const& command);
+    // 菜单「打开日志」：用系统默认程序打开当前实例的日志；文件不在时打开它所在目录。
+    // 路径只有主进程知道（隔离实例的目录不同），窗口不碰磁盘。
+    void on_widget_open_log();
     // 生产端菜单被点中：指令原样 POST 回同一份地址（悬浮窗/托盘菜单与任务栏请求都汇到
     // 这里）。不解释语义、不加工文本、日志里也不遮蔽。同时最多一条在飞，连点只保留最后一条。
     void submit_command(std::string const& command);
@@ -656,6 +661,7 @@ private:
     static void widget_menu_command_entry(void* context, std::wstring const& menu_id,
                                           std::wstring const& node_id,
                                           std::wstring const& command);
+    static void widget_open_log_entry(void* context);
     static bool widget_set_taskbar_component_entry(void* context, bool enabled);
     static bool widget_list_screens_entry(void* context,
                                           std::vector<widget::WidgetScreenEntry>& screens);
@@ -968,6 +974,7 @@ bool Master::start_display_face() {
         callbacks.refresh = &Master::widget_refresh_entry;
         callbacks.quit = &Master::widget_quit_entry;
         callbacks.menu_command = &Master::widget_menu_command_entry;
+        callbacks.open_log = &Master::widget_open_log_entry;
         callbacks.set_taskbar_component = &Master::widget_set_taskbar_component_entry;
         callbacks.list_screens = &Master::widget_list_screens_entry;
         callbacks.set_screen_enabled = &Master::widget_set_screen_entry;
@@ -1193,6 +1200,32 @@ void Master::on_widget_menu_command(std::wstring const& menu_id, std::wstring co
     // 这里也在窗口过程里：只组装请求体并开线程；网络动作在 submit_command 里异步进行。
     submit_command(command_body(utf8_from_wide(menu_id), utf8_from_wide(node_id),
                                 utf8_from_wide(command)));
+}
+
+void Master::widget_open_log_entry(void* context) {
+    if (auto* self = static_cast<Master*>(context)) {
+        self->on_widget_open_log();
+    }
+}
+
+void Master::on_widget_open_log() {
+    // 只做一次 ShellExecute：文件不存在时退回打开所在目录（隔离实例也一样）。
+    std::wstring target = log_path_;
+    DWORD const attributes = ::GetFileAttributesW(target.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        std::wstring::size_type const slash = target.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) {
+            target = target.substr(0, slash);
+        }
+    }
+    HINSTANCE const opened = ::ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr,
+                                             SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(opened) <= 32) {
+        log_format(L"log: 打不开日志（ShellExecute 返回 %lld）",
+                   static_cast<long long>(reinterpret_cast<INT_PTR>(opened)));
+    } else {
+        log_line(L"log: 已用系统默认程序打开日志");
+    }
 }
 
 void Master::widget_quit_entry(void* context) {

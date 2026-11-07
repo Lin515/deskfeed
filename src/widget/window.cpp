@@ -106,6 +106,8 @@ enum MenuCommand : UINT {
     kCmdExit = 5,
     // 这一项排在菜单第二，命令号接在旧的五个后面，不动已有取值。
     kCmdTopmost = 6,
+    // 「打开日志」：位于「退出」上方（倒数第二）。
+    kCmdOpenLog = 7,
     // 「托盘屏幕」子菜单里的条目从 1000 起，按弹出时现查到的屏幕顺序编号。
     kCmdScreenBase = 1000,
     // 生产端菜单的叶子从 20000 起，按每次弹出前重建时的展开顺序编号（见 producer_entries）。
@@ -720,6 +722,8 @@ void rebuild_context_menu_tail_of(WidgetState& self) {
         }
         ::AppendMenuW(self.menu, MF_SEPARATOR, 0, nullptr);
     }
+    // 倒数第二项：「打开日志」，固定存在（与生产端菜单无关）。
+    ::AppendMenuW(self.menu, MF_STRING, kCmdOpenLog, L"打开日志");
     ::AppendMenuW(self.menu, MF_STRING, kCmdExit, L"退出");
 }
 
@@ -1687,6 +1691,13 @@ void run_command_of(WidgetState& self, UINT command) {
                 self.callbacks.quit(self.callbacks.context);
             } else {
                 ::DestroyWindow(self.hwnd);
+            }
+            break;
+        case kCmdOpenLog:
+            // 日志路径只有主进程知道（隔离实例的目录不同）：窗口只递这一步委托，不碰磁盘。
+            log_line(L"widget: the open-log command was run");
+            if (self.callbacks.open_log != nullptr) {
+                self.callbacks.open_log(self.callbacks.context);
             }
             break;
         default:

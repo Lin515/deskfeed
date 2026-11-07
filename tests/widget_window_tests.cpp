@@ -226,6 +226,28 @@ WNDPROC window_proc_of(HWND window) {
     return reinterpret_cast<WNDPROC>(::GetWindowLongPtrW(window, GWLP_WNDPROC));
 }
 
+// 提示“收掉”的判据：**在一个上限内变成不可见**，而不是“SendMessage 返回时已经不可见”。
+//
+// `hide_hover_tip_of()` 只发 `TTM_TRACKACTIVATE FALSE`，收起本身由系统按“提示淡出”动画完成
+// （`SPI_GETTOOLTIPANIMATION` / `SPI_GETTOOLTIPFADE` 开着时约 300ms）。动画的推进要本线程的消息泵
+// 把消息取出来派发，所以只发同步消息、不泵消息的写法永远读不到“已不可见”——实测不泵消息时
+// `IsWindowVisible` 一直是真。
+//
+// 这里仍然是一条真判据：万一产品根本没发收起、或收起之后又把它显示回来，等到上限也不会变成
+// 不可见，用例照样红。
+constexpr unsigned kTipHideBudgetMs = 2000;
+
+bool wait_tip_hidden(HWND tip, unsigned budget_ms = kTipHideBudgetMs) {
+    unsigned long long const deadline = ::GetTickCount64() + budget_ms;
+    while (::IsWindowVisible(tip)) {
+        if (::GetTickCount64() >= deadline) {
+            return false;
+        }
+        pump_for(10);
+    }
+    return true;
+}
+
 // comctl32 现在为悬停持有**一个**工具（uId 固定为 0），文本按命中的条目换。
 constexpr UINT kHoverToolId = 0;
 
@@ -260,11 +282,20 @@ std::vector<std::wstring> expected_node_tips(deskfeed::Frame const& frame) {
 }
 
 // 在整个客户区上合成鼠标移动，返回“提示文本的变化序列”（空 = 提示没显示）。
+//
+// 开扫之前先等上一个提示收干净：提示的收起是淡出动画，动画没跑完时 `IsWindowVisible` 仍是真、
+// `TTM_GETTEXT` 还报着**上一处**的文本。不先把状态归零，扫描序列的第一项就会是那条残留文本，
+// 于是看起来像“横扫里多出了一个不该有的节点”。
+//
+// 别改成“把开扫时已挂着的文本当基线、只记录之后的变化”来省这一次等待：那样能不能扫到某个节点，
+// 取决于它在本次逐行扫描里是否恰好在某个“文本与基线不同”的时刻被越过，结果随淡出时序摇摆
+// （实测同一份二进制时而全绿、时而多报一条）。
 std::vector<std::wstring> sweep_hover_texts(HWND hwnd, HWND tip, int step = 2) {
     RECT client{};
     if (!::GetClientRect(hwnd, &client)) {
         return {};
     }
+    wait_tip_hidden(tip);
     std::vector<std::wstring> seen;
     std::wstring last = L"<start>";
     for (int y = 1; y < client.bottom; y += step) {
@@ -319,6 +350,8 @@ bool find_hover_point(HWND hwnd, HWND tip, std::wstring const& text, POINT* out)
     if (!::GetClientRect(hwnd, &client)) {
         return false;
     }
+    // 同上：先把残留的提示收干净，否则它还显示着上一次的文本，会被当成“这里就是这个节点”。
+    wait_tip_hidden(tip);
     for (int y = 1; y < client.bottom; y += 2) {
         for (int x = 1; x < client.right; x += 2) {
             ::SendMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(x, y));
@@ -433,12 +466,12 @@ void test_hover_shows_each_nodes_own_tip() {
 
     // 行外的空白处（左上角内边距）不该冒提示。
     ::SendMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(2, 2));
-    check(!::IsWindowVisible(tip), "the padding around the rows shows no tip");
+    check(wait_tip_hidden(tip), "the padding around the rows shows no tip");
 
     // 合成一条 WM_MOUSELEAVE：提示必须收掉。
     ::SendMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(10, 10));
     ::SendMessageW(hwnd, WM_MOUSELEAVE, 0, 0);
-    check(!::IsWindowVisible(tip), "leaving the window hides the tip");
+    check(wait_tip_hidden(tip), "leaving the window hides the tip");
 
     // 内容清空：窗口隐藏，提示也必须跟着收掉。
     deskfeed::Frame empty;
@@ -446,7 +479,7 @@ void test_hover_shows_each_nodes_own_tip() {
     ::SendMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(10, 10));
     window.apply(empty);
     check(!::IsWindowVisible(hwnd), "an empty frame hides the window");
-    check(!::IsWindowVisible(tip), "an empty frame hides the hover tip too");
+    check(wait_tip_hidden(tip), "an empty frame hides the hover tip too");
 
     window.destroy();
 }
@@ -540,7 +573,7 @@ void test_hover_same_node_survives_refresh() {
     std::vector<std::string> const fewer_values{"1C", "2C"};
     std::vector<std::string> const fewer_details{"detail 0 changed", "detail 1"};
     window.apply(hover_frame(fewer_values, fewer_details));
-    check(!::IsWindowVisible(tip), "the hovered node disappearing hides the tip");
+    check(wait_tip_hidden(tip), "the hovered node disappearing hides the tip");
 
     // (4) 内容清空：一样必须收掉。
     POINT first{0, 0};
@@ -551,7 +584,7 @@ void test_hover_same_node_survives_refresh() {
     deskfeed::Frame empty;
     empty.kind = deskfeed::ViewKind::Content;
     window.apply(empty);
-    check(!::IsWindowVisible(tip), "an empty frame hides the tip of the displayed node");
+    check(wait_tip_hidden(tip), "an empty frame hides the tip of the displayed node");
     window.destroy();
 }
 
@@ -674,7 +707,10 @@ void test_hover_and_detail_stress_keeps_state_consistent() {
             window.apply(empty);
             ::SendMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(10, 10));
             if (::IsWindowVisible(tip)) {
-                hidden_when_empty = false;
+                // 空帧之后提示按淡出动画收起：这里同样是“上限内变成不可见”，不是“立刻不可见”。
+                if (!wait_tip_hidden(tip)) {
+                    hidden_when_empty = false;
+                }
             }
         }
         if (round % 4 == 3) {

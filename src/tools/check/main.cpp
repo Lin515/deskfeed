@@ -20,6 +20,8 @@
 namespace {
 
 using deskfeed::ItemState;
+using deskfeed::Menu;
+using deskfeed::MenuNode;
 using deskfeed::Snapshot;
 using deskfeed::ValidationKind;
 using deskfeed::ValidationResult;
@@ -167,6 +169,52 @@ std::string json_escape(std::string const& text) {
 
 std::string quote(std::string const& text) { return "\"" + json_escape(text) + "\""; }
 
+// 菜单树：整棵原样输出（id / label / command / checked / enabled / children），便于离线核对
+// 生产端到底下发了什么。检查器不解释语义，只做搬运。
+void append_menu_nodes(std::string& out, std::vector<MenuNode> const& nodes) {
+    out += "[";
+    for (std::size_t index = 0; index < nodes.size(); ++index) {
+        MenuNode const& node = nodes[index];
+        if (index > 0) {
+            out += ",";
+        }
+        out += "{\"id\":" + quote(node.id) + ",\"label\":" + quote(node.label);
+        if (!node.command.empty()) {
+            out += ",\"command\":" + quote(node.command);
+        }
+        out += ",\"checked\":";
+        out += node.checked ? "true" : "false";
+        out += ",\"enabled\":";
+        out += node.enabled ? "true" : "false";
+        out += ",\"children\":";
+        append_menu_nodes(out, node.children);
+        out += "}";
+    }
+    out += "]";
+}
+
+void append_menus_json(std::string& out, std::vector<Menu> const& menus) {
+    out += "[";
+    for (std::size_t index = 0; index < menus.size(); ++index) {
+        Menu const& menu = menus[index];
+        if (index > 0) {
+            out += ",";
+        }
+        out += "{\"id\":" + quote(menu.id) + ",\"label\":" + quote(menu.label) + ",\"children\":";
+        append_menu_nodes(out, menu.children);
+        out += "}";
+    }
+    out += "]";
+}
+
+std::size_t menu_node_count(std::vector<MenuNode> const& nodes) {
+    std::size_t count = nodes.size();
+    for (MenuNode const& node : nodes) {
+        count += menu_node_count(node.children);
+    }
+    return count;
+}
+
 std::string report_json(bool accept, char const* kind, std::string const& message, std::size_t bytes,
                         Snapshot const* snapshot) {
     std::string out = "{";
@@ -193,8 +241,10 @@ std::string report_json(bool accept, char const* kind, std::string const& messag
                    ",\"detail\":" + quote(item.detail) + "}";
         }
         out += "]";
+        out += ",\"menus\":";
+        append_menus_json(out, snapshot->menus);
     } else {
-        out += ",\"version\":null,\"expiresAtMs\":null,\"items\":[]";
+        out += ",\"version\":null,\"expiresAtMs\":null,\"items\":[],\"menus\":[]";
     }
     out += "}";
     return out;
@@ -213,6 +263,18 @@ void print_human(bool accept, char const* kind, std::string const& message, std:
             deskfeed::console_write_stdout("  " + item.id + " | " + item.label + " | " +
                                           item.value + " | " + deskfeed::item_state_name(item.state) +
                                           "\n");
+        }
+        if (!snapshot->menus.empty()) {
+            std::size_t nodes = 0;
+            for (auto const& menu : snapshot->menus) {
+                nodes += 1 + menu_node_count(menu.children);
+            }
+            deskfeed::console_write_stdout(
+                "menus: " + std::to_string(snapshot->menus.size()) + " root(s), " +
+                std::to_string(nodes) + " node(s)\n");
+            for (auto const& menu : snapshot->menus) {
+                deskfeed::console_write_stdout("  [" + menu.id + "] " + menu.label + "\n");
+            }
         }
         return;
     }

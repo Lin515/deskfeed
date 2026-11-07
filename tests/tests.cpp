@@ -3237,6 +3237,51 @@ TEST(check_report_json_accept_path_is_strict_json) {
     CHECK_EQ(items->items.size(), static_cast<std::size_t>(1));
 }
 
+TEST(check_report_json_carries_the_producer_menu_tree) {
+    std::string error;
+    TempFile file;
+    std::string const body =
+        "{\"version\":1,\"items\":[{\"id\":\"a\",\"label\":\"A\",\"value\":\"V\"}],"
+        "\"menus\":[{\"id\":\"gpt\",\"label\":\"切换 GPT 账号\",\"children\":["
+        "{\"id\":\"acc-1\",\"label\":\"主号\",\"command\":\"Switch acc-1\",\"checked\":true},"
+        "{\"id\":\"more\",\"label\":\"更多\",\"children\":["
+        "{\"id\":\"acc-2\",\"label\":\"备用号\",\"command\":\"Switch acc-2\",\"enabled\":false}]}]}]}";
+    CHECK(file.write(body, "menus.json", error));
+
+    CheckRun run;
+    CHECK(run.start({L"--file", file.path(), L"--report", L"json"}, CheckRun::Stdin::None, L"",
+                    error));
+    CheckResult result;
+    CHECK(run.finish(result, 30000));
+    CHECK_EQ(result.exit_code, static_cast<DWORD>(0));
+
+    deskfeed::JsonValue parsed;
+    std::string parse_error;
+    CHECK(deskfeed::json_parse(result.out, parsed, parse_error));
+    deskfeed::JsonValue const* menus = parsed.member("menus");
+    CHECK(menus != nullptr && menus->is_array());
+    if (menus != nullptr && menus->items.size() == 1) {
+        deskfeed::JsonValue const& root = menus->items[0];
+        deskfeed::JsonValue const* id = root.member("id");
+        CHECK(id != nullptr && id->is_string() && id->text == "gpt");
+        deskfeed::JsonValue const* children = root.member("children");
+        CHECK(children != nullptr && children->items.size() == 2);
+        if (children != nullptr && children->items.size() == 2) {
+            deskfeed::JsonValue const* checked = children->items[0].member("checked");
+            CHECK(checked != nullptr && checked->is_bool() && checked->boolean);
+            deskfeed::JsonValue const* command = children->items[0].member("command");
+            CHECK(command != nullptr && command->is_string() &&
+                  command->text == "Switch acc-1");
+            deskfeed::JsonValue const* nested = children->items[1].member("children");
+            CHECK(nested != nullptr && nested->items.size() == 1);
+            if (nested != nullptr && nested->items.size() == 1) {
+                deskfeed::JsonValue const* enabled = nested->items[0].member("enabled");
+                CHECK(enabled != nullptr && enabled->is_bool() && !enabled->boolean);
+            }
+        }
+    }
+}
+
 TEST(check_report_json_reject_path_is_strict_json) {
     std::string error;
     TempFile file;

@@ -21,8 +21,16 @@ node minimal-producer.mjs --port 8099
 | `?status=<code>` | 直接返回该状态码（例如 `?status=204`），不带快照正文。 |
 | `?slow-headers=<ms>` | 延迟写响应头（慢头部）。 |
 | `?slow-chunk=<ms>` | 分块发送正文，每块之间等待（慢滴流）。 |
+| `?menus=1` | 带上生产端菜单「切换 GPT 账号」（两项，√ 随收到的指令移动），并多一条「最近指令」读数。 |
 
 `slow-*` 两个开关专门给“整次取数的墙钟预算”做压力验证。
+
+## 指令回传
+
+`POST /snapshot` 是消费端把菜单指令送回来的那条路（字段见
+[docs/protocol.md](../../docs/protocol.md) 的「指令回传」）。示例收到 `Switch acc-1` /
+`Switch acc-2` 就移动 √ 并记下最近一条指令，随后的一次 `GET /snapshot?menus=1` 立刻带出新状态
+——这就是消费端短窗口补取用来对齐的东西。其它指令只记录、不改变状态。应答是 `204`（2xx 即算接受）。
 
 ## 配合 DeskFeed 使用
 

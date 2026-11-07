@@ -17,7 +17,8 @@ ctest --test-dir .agent/build/debug --output-on-failure
 回环 HTTP 的整次墙钟预算与取消、显示帧编解码与显示邮箱（每次读的帧头校验、生产者退出后不再交出
 陈旧帧、消费者始终绑定原生产者身份）、帧里生产端菜单节的嵌套/√/置灰往返与容量、形状拒绝
 （根数、节点总数、层级、分组与叶子二选一）、托盘屏幕配置的解析/规范化与退化规则、主进程屏幕配置的
-落盘与配置变化后的重发帧、检查器输出的严格 JSON 与 `--stdin` 的管道输入、
+落盘与配置变化后的重发帧、检查器输出的严格 JSON（含 `menus` 整棵树）与 `--stdin` 的管道输入、
+控制通道 `MenuCommand` 的三参数原样往返、
 以及条件退出与 `--wait-exit-ms` 的“等到实例真的退出 / 拿不到证据就返回 5 且不发 IPC”两条路径。
 全部离线：不读凭据、不连外网、不注入、不碰用户正在跑的实例（回环用例只连 `127.0.0.1`）。
 
@@ -126,8 +127,15 @@ mutex/event/mapping）。这条**绝对**断言是环境依赖的错误：Debug 
 
 ```json
 {"accept":true,"kind":"none","message":"","bodyBytes":210,"version":1,"expiresAtMs":1791825470141,
- "items":[{"id":"cpu","label":"CPU","value":"54℃","state":"ok","detail":"最近一次采样结果"}]}
+ "items":[{"id":"cpu","label":"CPU","value":"54℃","state":"ok","detail":"最近一次采样结果"}],
+ "menus":[{"id":"gpt","label":"切换 GPT 账号","children":[{"id":"acc-1","label":"主号",
+   "command":"Switch acc-1","checked":true,"enabled":true,"children":[]}]}]}
 ```
+
+`menus` 是生产端菜单的**整棵树**原样搬运（`id` / `label` / `command` / `checked` / `enabled` /
+`children`）；没有菜单与拒绝路径都是空数组。检查器不解释菜单语义，只让你离线看清生产端到底下发了
+什么（`tests/tests.cpp` 的 `check_report_json_carries_the_producer_menu_tree` 钉住这一点）。
+人读模式另打一行 `menus: <根数> root(s), <节点数> node(s)` 与每个根的 id/label。
 
 `kind` 是校验原因（`too-large` / `encoding` / `parse` / `root` / `version` / `items` / `item-shape` /
 `required-field` / `field-type` / `field-limit` / `item-count` / `duplicate-id` / `empty-id` /
@@ -199,7 +207,7 @@ Get-Content inspect.json
 | HTTP | **单元层**（CTest 内的 `deskfeed-tests`，只连进程内 `127.0.0.1` 的 mock 生产端）：仅 200 接纳、204/304 不代替清空、有界 redirect、正文超限、慢头部/慢滴流、取消；**真实 HTTPS/TLS** 不在 CTest 里，见下面"独立 HTTPS 检查器验收" |
 | 配置事务 | URL 落盘/重启独立、PID 不落盘、无 URL、不同字符串换源清缓存、同 URL 重绑；非法 PID/保存失败整条无副作用 |
 | 命令与竞态 | 无参不接管、`--url` 单独解绑、并发短命客户端、就绪/发送超时、迟到旧 HTTP、旧绑定退出不影响新绑定 |
-| 显示与任务栏 | 显示帧/邮箱与负载侧收尾协议在**离线与自测宿主**范围内已验证（含进程守卫与两侧 DLL 审计）；托盘屏幕配置的解析、退化规则与主进程落盘/重发帧有离线用例；通知区域图标的单击不动作/双击走显示请求、`--hidden` 不绕过，有隐藏窗口用例（用例里不登记真实托盘图标）；自测宿主的真实 XAML `--feed --cores 1/2/3` 矩阵按"卸载引用必须正好为 1"硬判（见下一节）；**真机多显示器任务栏**已验收（2026-10-24：两块 2560×1440、96 DPI 的显示器上注入真机 explorer，单主屏／仅副屏／双屏／全部关闭四种配置的块落点与增删都正确，屏幕归属靠 `Start` 锚点唯一命中；同一环境还顺带验证了 `--stop` 能真正卸载模块） |
+| 显示与任务栏 | 显示帧/邮箱与负载侧收尾协议在**离线与自测宿主**范围内已验证（含进程守卫与两侧 DLL 审计）；生产端菜单在帧里（v3）与悬浮窗/托盘菜单里的重建、√/置灰、点击转交与命令号映射有离线用例；负载侧的任务栏菜单构建与 `MenuCommand` 转交只有**线格式与建模**层面的离线覆盖，**真机任务栏菜单的渲染与点击尚未验收**；托盘屏幕配置的解析、退化规则与主进程落盘/重发帧有离线用例；通知区域图标的单击不动作/双击走显示请求、`--hidden` 不绕过，有隐藏窗口用例（用例里不登记真实托盘图标）；自测宿主的真实 XAML `--feed --cores 1/2/3` 矩阵按"卸载引用必须正好为 1"硬判（见下一节）；**真机多显示器任务栏**已验收（2026-10-24：两块 2560×1440、96 DPI 的显示器上注入真机 explorer，单主屏／仅副屏／双屏／全部关闭四种配置的块落点与增删都正确，屏幕归属靠 `Start` 锚点唯一命中；同一环境还顺带验证了 `--stop` 能真正卸载模块） |
 
 ### 负载卸载引用判据（`--feed --cores 2/3`，2026-10-13）
 

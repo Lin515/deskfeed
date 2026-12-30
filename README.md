@@ -191,7 +191,7 @@ deskfeed-check.exe --url "https://example.com/snapshot" --report json
 | [docs/native-safety.md](<docs/native-safety.md>) | 原生侧安全：收尾门禁、进程守卫、`DeskFeedStop` 返回值、已接受的残余窗口 |
 | [schema/snapshot-v1.schema.json](<schema/snapshot-v1.schema.json>) | 读数快照 v1 的机器可读约束 |
 | [schema/menu-v1.schema.json](<schema/menu-v1.schema.json>) | 菜单源 v1 事件与指令回传的机器可读约束 |
-| [examples/producer/](<examples/producer/README.md>) | 不依赖任何私有生产端的最小生产端示例 |
+| [examples/producer/](<examples/producer/README.md>) | 不依赖任何私有生产端或第三方依赖的生产端示例：只读读数源，以及带独立菜单源（SSE 与指令回传）的交互式示例 |
 
 ## 安全边界
 

@@ -175,14 +175,21 @@ mutex/event/mapping）。这条**绝对**断言是环境依赖的错误：Debug 
 [protocol.md](protocol.md) 的失效与到期规则。
 没有 `--insecure` 之类的 TLS 绕过开关，这是刻意的。
 
-## mock 生产端
+## 示例生产端
 
 ```powershell
+# 只读读数示例：只有 GET /snapshot
 node examples\producer\minimal-producer.mjs --port 8099
+
+# 交互式示例：/snapshot 只读读数，/menu 是独立的菜单源（GET SSE + POST 指令）
+node examples\producer\interactive-producer.mjs --port 8099
 ```
 
-开关见 [examples/producer/README.md](../examples/producer/README.md)：`?clear=1`、`?expired=1`、
+`--port 0` 由系统分配端口，启动日志会打印实际端口；两个示例都只监听 `127.0.0.1`、只用 Node.js
+内置模块，不依赖任何私有生产端。读数的故障开关见
+[examples/producer/README.md](../examples/producer/README.md)：`?clear=1`、`?expired=1`、
 `?no-expiry=1`、`?ttl-ms=`、`?bad=1`、`?status=`、`?slow-headers=`、`?slow-chunk=`。
+菜单源（`/menu`）的状态选择/切换、全树广播、仅原连接回执、拒绝、心跳与断开清理也见该说明。
 
 ## 安全验收流程（必须照做）
 
@@ -190,11 +197,12 @@ node examples\producer\minimal-producer.mjs --port 8099
 
 ```powershell
 $bin = ".agent\build\debug\bin"
-node examples\producer\minimal-producer.mjs --port 8099   # 另开一个窗口
+node examples\producer\interactive-producer.mjs --port 8099   # 另开一个窗口；只读验收可用 minimal-producer.mjs
 
-# 用隔离命名空间 + 无界面 + 不注入 启动主实例
+# 用隔离命名空间 + 无界面 + 不注入 启动主实例；--menu-url 是独立的菜单源
 Start-Process -FilePath "$bin\deskfeed.exe" -ArgumentList @(
-  '--scope','acc1','--headless','--url','http://127.0.0.1:8099/snapshot')
+  '--scope','acc1','--headless','--url','http://127.0.0.1:8099/snapshot',
+  '--menu-url','http://127.0.0.1:8099/menu')
 
 # 查询运行状态（--inspect 不会新建实例）
 $p = Start-Process -FilePath "$bin\deskfeed.exe" -ArgumentList @('--scope','acc1','--inspect') `

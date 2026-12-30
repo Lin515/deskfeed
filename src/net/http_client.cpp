@@ -14,9 +14,11 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
-// 一次取数的整次墙钟取消。
+// 一次请求（快照 GET、指令 POST 或菜单 SSE）的截止与取消。
 //
 // 为什么必须是异步 WinHTTP：同步句柄的四段超时（解析/连接/发送/接收）各自独立，且
 // WinHttpSetTimeouts 只在请求发出前可靠生效。所以“每次阻塞调用前按剩余预算重设超时”
@@ -25,7 +27,7 @@
 //
 // 异步模型下才有一条可证明的边界，而且取消是文档化行为（Concurrency in WinHTTP：
 // 异步操作尚未完成时，应用可以通过关闭相关句柄来请求取消）。线程模型固定为：
-// **驱动线程**（调用 http_get 的那一条）独占所有 WinHTTP 句柄操作——发起操作、等到完成
+// **驱动线程**（调用 http_get/http_post/http_sse 的那一条）独占所有 WinHTTP 句柄操作——发起操作、等到完成
 // 通知、再发起下一个；完成回调只做“记下状态 + 唤醒”，不碰任何 WinHTTP 调用。取消时驱动
 // 线程没有卡在 WinHTTP 里，可以合法地自己关掉请求句柄，不存在跨线程关句柄的竞态。
 //
@@ -54,6 +56,12 @@ constexpr long long kCloseWaitMs = 1500;   // 收句柄的礼貌等待上限（�
 // 指令回传的响应正文只“读掉丢弃”：封顶 4 KiB（与 docs/http.md 的「指令回传」一致），
 // 避免一个话痨端点把整次回传拖到预算边缘。
 constexpr std::size_t kMaxDrainedBytes = 4 * 1024;
+// SSE 菜单流：没有整次预算，只按“多久没有收到任何字节”计空闲；注释心跳同样算活动。
+constexpr long long kSseIdleTimeoutMs = 45 * 1000;
+// 单行缓冲的上限比 data 的 1 MiB 稍宽，给字段名与 `data: ` 前缀留出空间。
+constexpr std::size_t kMaxSseLineBytes = kMaxBodyBytes + 64;
+// 流式读取每次最多向 WinHTTP 要这么多字节，避免服务端报一个巨大 available 时先分配同样大的缓冲。
+constexpr DWORD kSseReadChunkBytes = 16 * 1024;
 
 long long now_ms() { return static_cast<long long>(::GetTickCount64()); }
 
@@ -98,15 +106,15 @@ HttpResult fail(HttpFailure failure, std::string error, long status = 0) {
     return result;
 }
 
-bool query_location(HINTERNET request, std::wstring& out) {
+bool query_header_string(HINTERNET request, DWORD query, std::wstring& out) {
     DWORD bytes = 0;
-    ::WinHttpQueryHeaders(request, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, nullptr,
+    ::WinHttpQueryHeaders(request, query, WINHTTP_HEADER_NAME_BY_INDEX, nullptr,
                           &bytes, WINHTTP_NO_HEADER_INDEX);
     if (bytes < sizeof(wchar_t)) {
         return false;
     }
     std::wstring buffer(bytes / sizeof(wchar_t) + 1, L'\0');
-    if (::WinHttpQueryHeaders(request, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+    if (::WinHttpQueryHeaders(request, query, WINHTTP_HEADER_NAME_BY_INDEX,
                               buffer.data(), &bytes, WINHTTP_NO_HEADER_INDEX) == FALSE) {
         return false;
     }
@@ -114,6 +122,239 @@ bool query_location(HINTERNET request, std::wstring& out) {
     out = buffer;
     return !out.empty();
 }
+
+bool query_location(HINTERNET request, std::wstring& out) {
+    return query_header_string(request, WINHTTP_QUERY_LOCATION, out);
+}
+
+std::wstring trim_ows(std::wstring_view text) {
+    std::size_t begin = 0;
+    std::size_t end = text.size();
+    while (begin < end && (text[begin] == L' ' || text[begin] == L'\t')) {
+        ++begin;
+    }
+    while (end > begin && (text[end - 1] == L' ' || text[end - 1] == L'\t')) {
+        --end;
+    }
+    return std::wstring(text.substr(begin, end - begin));
+}
+
+std::wstring ascii_lower(std::wstring_view text) {
+    std::wstring out;
+    out.reserve(text.size());
+    for (wchar_t character : text) {
+        if (character >= L'A' && character <= L'Z') {
+            out.push_back(static_cast<wchar_t>(character - L'A' + L'a'));
+        } else {
+            out.push_back(character);
+        }
+    }
+    return out;
+}
+
+// SSE 的媒体类型必须是 text/event-stream；charset 可以省略（SSE 默认 UTF-8），若出现则必须是 UTF-8。
+bool validate_sse_content_type(std::wstring const& raw, std::string& error) {
+    std::wstring const lowered = ascii_lower(raw);
+    std::wstring const media = ascii_lower(trim_ows(std::wstring_view(lowered).substr(0, lowered.find(L';'))));
+    if (media != L"text/event-stream") {
+        error = "SSE 响应的 Content-Type 不是 text/event-stream";
+        return false;
+    }
+    std::size_t cursor = lowered.find(L';');
+    while (cursor != std::wstring::npos) {
+        ++cursor;
+        std::size_t const next = lowered.find(L';', cursor);
+        std::wstring const part = trim_ows(std::wstring_view(lowered).substr(
+            cursor, next == std::wstring::npos ? std::wstring::npos : next - cursor));
+        cursor = next;
+        if (part.empty()) {
+            continue;
+        }
+        std::size_t const equals = part.find(L'=');
+        if (equals == std::wstring::npos) {
+            continue;
+        }
+        std::wstring const name = trim_ows(std::wstring_view(part).substr(0, equals));
+        if (name != L"charset") {
+            continue;
+        }
+        std::wstring value = trim_ows(std::wstring_view(part).substr(equals + 1));
+        if (value.size() >= 2 && value.front() == L'"' && value.back() == L'"') {
+            value = value.substr(1, value.size() - 2);
+            value = trim_ows(value);
+        }
+        if (value != L"utf-8") {
+            error = "SSE Content-Type 的 charset 不是 UTF-8";
+            return false;
+        }
+    }
+    return true;
+}
+
+enum class SseAction { Continue, Stop, Failed };
+
+// 增量 SSE 解析器。只关心 data 的完整事件；注释心跳、event/id/retry 等字段按标准忽略。
+// 行结束符支持 LF、CRLF 与单独的 CR（包括跨网络块拆分的情况）；每行按 UTF-8 校验。
+struct SseParser {
+    std::string line;
+    std::string data;
+    bool has_data = false;
+    bool skip_lf = false;       // 上一个字节是 CR，下一字节若是 LF 属于同一个 CRLF
+    bool bom_pending = true;    // 流开头的 UTF-8 BOM 可能跨块到达，先留最多 3 字节判断
+    std::string bom_probe;
+    HttpFailure failure = HttpFailure::None;
+    std::string error;
+
+    void fail(HttpFailure kind, std::string message) {
+        if (failure == HttpFailure::None) {
+            failure = kind;
+            error = std::move(message);
+        }
+    }
+
+    SseAction append_data(std::string_view value) {
+        if (value.size() > kMaxBodyBytes) {
+            fail(HttpFailure::TooLarge,
+                 "SSE 单个事件的 data 超过 " + std::to_string(kMaxBodyBytes) + " 字节");
+            return SseAction::Failed;
+        }
+        std::size_t const extra = value.size() + (has_data ? 1 : 0);
+        if (extra > kMaxBodyBytes || data.size() > kMaxBodyBytes - extra) {
+            fail(HttpFailure::TooLarge,
+                 "SSE 单个事件的 data 超过 " + std::to_string(kMaxBodyBytes) + " 字节");
+            return SseAction::Failed;
+        }
+        if (has_data) {
+            data.push_back('\n');
+        }
+        data.append(value);
+        has_data = true;
+        return SseAction::Continue;
+    }
+
+    SseAction dispatch(std::function<bool(std::string_view)> const& on_data) {
+        if (!has_data) {
+            data.clear();
+            return SseAction::Continue;
+        }
+        if (!utf8_validate(data)) {
+            fail(HttpFailure::Receive, "SSE 事件的 data 不是合法 UTF-8");
+            return SseAction::Failed;
+        }
+        bool const keep_reading = on_data(std::string_view(data));
+        data.clear();
+        has_data = false;
+        return keep_reading ? SseAction::Continue : SseAction::Stop;
+    }
+
+    SseAction end_line(std::function<bool(std::string_view)> const& on_data) {
+        if (line.empty()) {
+            return dispatch(on_data);
+        }
+        if (!utf8_validate(line)) {
+            fail(HttpFailure::Receive, "SSE 流包含非法 UTF-8");
+            line.clear();
+            return SseAction::Failed;
+        }
+        if (line[0] != ':') {  // ':' 开头的是注释（心跳）
+            std::size_t const colon = line.find(':');
+            std::string_view field = std::string_view(line).substr(0, colon);
+            if (field == "data") {
+                std::string_view value = colon == std::string::npos
+                                             ? std::string_view()
+                                             : std::string_view(line).substr(colon + 1);
+                if (!value.empty() && value.front() == ' ') {
+                    value.remove_prefix(1);
+                }
+                SseAction const appended = append_data(value);
+                if (appended != SseAction::Continue) {
+                    line.clear();
+                    return appended;
+                }
+            }
+        }
+        line.clear();
+        return SseAction::Continue;
+    }
+
+    SseAction feed_bytes(std::string_view bytes, std::function<bool(std::string_view)> const& on_data) {
+        for (char const raw : bytes) {
+            unsigned char const byte = static_cast<unsigned char>(raw);
+            if (skip_lf) {
+                skip_lf = false;
+                if (byte == '\n') {
+                    continue;
+                }
+            }
+            if (byte == '\r') {
+                SseAction const ended = end_line(on_data);
+                if (ended != SseAction::Continue) {
+                    return ended;
+                }
+                skip_lf = true;
+            } else if (byte == '\n') {
+                SseAction const ended = end_line(on_data);
+                if (ended != SseAction::Continue) {
+                    return ended;
+                }
+            } else {
+                if (line.size() >= kMaxSseLineBytes) {
+                    fail(HttpFailure::TooLarge,
+                         "SSE 单行超过 " + std::to_string(kMaxSseLineBytes) + " 字节");
+                    return SseAction::Failed;
+                }
+                line.push_back(raw);
+            }
+        }
+        return SseAction::Continue;
+    }
+
+    SseAction feed(std::string_view bytes, std::function<bool(std::string_view)> const& on_data) {
+        // 只在流开头探测并丢弃一个 UTF-8 BOM；非 BOM 的字节立刻交给行解析。
+        while (bom_pending && !bytes.empty()) {
+            bom_probe.push_back(bytes.front());
+            bytes.remove_prefix(1);
+            bool decided = false;
+            bool strip = false;
+            if (bom_probe.size() == 1) {
+                decided = static_cast<unsigned char>(bom_probe[0]) != 0xEF;
+            } else if (bom_probe.size() == 2) {
+                decided = static_cast<unsigned char>(bom_probe[1]) != 0xBB;
+            } else {
+                decided = true;
+                strip = static_cast<unsigned char>(bom_probe[2]) == 0xBF;
+            }
+            if (decided) {
+                bom_pending = false;
+                std::string probe = std::move(bom_probe);
+                bom_probe.clear();
+                if (!strip) {
+                    SseAction const fed = feed_bytes(probe, on_data);
+                    if (fed != SseAction::Continue) {
+                        return fed;
+                    }
+                }
+            }
+        }
+        if (bytes.empty()) {
+            return SseAction::Continue;
+        }
+        return feed_bytes(bytes, on_data);
+    }
+
+    SseAction finish() {
+        if (bom_pending && !bom_probe.empty()) {
+            line.append(bom_probe);
+            bom_probe.clear();
+            bom_pending = false;
+        }
+        if (!line.empty() || has_data) {
+            fail(HttpFailure::Receive, "SSE 流在事件或行结束前关闭");
+            return SseAction::Failed;
+        }
+        return SseAction::Continue;
+    }
+};
 
 // 驱动线程等待的完成通知位。与 WinHTTP 的状态码一一对应，只保留这一层真正要用的几个。
 constexpr std::uint32_t kFlagSendComplete = 0x01;
@@ -318,21 +559,25 @@ char const* http_failure_name(HttpFailure failure) {
 
 namespace {
 
-// GET 与 POST 共用的请求描述。两者的差别只在方法、请求体与两条策略：是否跟重定向
-// （指令回传**不跟**：307/308 会把指令发到别处，而保存的地址才是生产端），以及是否保留
-// 响应正文（取数要正文，指令回传只要状态码，正文读掉丢弃）。
+// 三种请求共用的描述。差别在方法、请求体与响应策略：普通取数要完整正文并接受有界重定向；
+// 指令回传只要 2xx、不跟重定向并把正文读掉；SSE 只接受 200 的 text/event-stream、不跟重定向，
+// 正文交给增量解析器逐事件回调。
+enum class ResponseMode { FullBody, Drain, Sse };
+
 struct RequestSpec {
     wchar_t const* method = L"GET";
     std::string body;
     std::wstring content_type;
+    std::wstring accept;
     bool follow_redirects = true;
-    bool keep_body = true;
+    ResponseMode mode = ResponseMode::FullBody;
+    std::function<bool(std::string_view)> const* on_sse_data = nullptr;
 };
 
 HttpResult run_request(std::wstring const& url, RequestSpec const& spec, HttpLimits const& limits,
                        std::atomic<bool> const* abort) {
     long long const budget = limits.timeout_ms > 0 ? limits.timeout_ms : kDefaultTimeoutMs;
-    long long const deadline = now_ms() + budget;
+    long long deadline = now_ms() + budget;
 
     if (abort != nullptr && abort->load()) {
         return fail(HttpFailure::Aborted, "取数已取消");
@@ -385,7 +630,11 @@ HttpResult run_request(std::wstring const& url, RequestSpec const& spec, HttpLim
     ::WinHttpSetTimeouts(session, to_timeout_ms(budget), to_timeout_ms(budget),
                          to_timeout_ms(budget), to_timeout_ms(budget));
 
-    auto budget_error = [budget] {
+    auto timeout_error = [&spec, budget] {
+        if (spec.mode == ResponseMode::Sse) {
+            return fail(HttpFailure::Timeout,
+                        "SSE 流空闲超过 " + std::to_string(kSseIdleTimeoutMs) + " ms");
+        }
         return fail(HttpFailure::Timeout,
                     "超过 " + std::to_string(budget) + " ms 整次取数预算");
     };
@@ -426,7 +675,7 @@ HttpResult run_request(std::wstring const& url, RequestSpec const& spec, HttpLim
             case WaitResult::Signaled:
                 return true;
             case WaitResult::Timeout:
-                result = budget_error();
+                result = timeout_error();
                 return false;
             case WaitResult::Aborted:
                 result = fail(HttpFailure::Aborted, "取数已取消");
@@ -438,7 +687,7 @@ HttpResult run_request(std::wstring const& url, RequestSpec const& spec, HttpLim
                     code = ctx->failed_code;
                 }
                 if (code == ERROR_WINHTTP_TIMEOUT) {
-                    result = budget_error();
+                    result = timeout_error();
                 } else {
                     result = fail(classify(code, fallback),
                                   what + "失败：" + to_utf8_safe(last_error_text(code)));
@@ -467,7 +716,7 @@ HttpResult run_request(std::wstring const& url, RequestSpec const& spec, HttpLim
             break;
         }
         if (deadline - now_ms() <= 0) {
-            result = budget_error();
+            result = timeout_error();
             break;
         }
 
@@ -508,9 +757,14 @@ HttpResult run_request(std::wstring const& url, RequestSpec const& spec, HttpLim
         DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         ::WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy));
 
-        // 1) 发送请求（POST 带请求体与 Content-Type；GET 两样都没有）
-        std::wstring const headers =
-            spec.content_type.empty() ? std::wstring() : L"Content-Type: " + spec.content_type + L"\r\n";
+        // 1) 发送请求（POST 带请求体与 Content-Type；SSE 带标准 Accept；普通 GET 两者都没有）
+        std::wstring headers;
+        if (!spec.content_type.empty()) {
+            headers += L"Content-Type: " + spec.content_type + L"\r\n";
+        }
+        if (!spec.accept.empty()) {
+            headers += L"Accept: " + spec.accept + L"\r\n";
+        }
         reset_flags(*ctx, request);
         if (::WinHttpSendRequest(request,
                                  headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(),
@@ -560,9 +814,10 @@ HttpResult run_request(std::wstring const& url, RequestSpec const& spec, HttpLim
 
         if (is_redirect_status(status)) {
             if (!spec.follow_redirects) {
-                // 指令回传不跟随重定向：307/308 会把指令原样发到别的主机去。
+                // 指令回传与 SSE 都不跟随重定向：307/308 会把请求发到别的主机，SSE 也会漏掉
+                // 原地址的完整树；配置里保存的地址才是唯一目标。
                 result = fail(HttpFailure::Redirect,
-                              "上游返回 " + std::to_string(status) + "，指令回传不跟随重定向",
+                              "上游返回 " + std::to_string(status) + "，该请求不跟随重定向",
                               static_cast<long>(status));
                 break;
             }
@@ -605,14 +860,123 @@ HttpResult run_request(std::wstring const& url, RequestSpec const& spec, HttpLim
         }
 
         result.status = static_cast<long>(status);
-        // 取数只认 200（204 / 304 都不是快照）；指令回传认 2xx（201 / 202 / 204 都表示收下了，
-        // 而且它根本不看正文）。
-        bool const acceptable = spec.keep_body ? status == 200
-                                               : (status >= 200 && status < 300);
+        // 取数与 SSE 只认 200（204 / 304 都不是快照/流）；指令回传认 2xx（201 / 202 / 204 都
+        // 表示收下了，而且它根本不看正文）。
+        bool const acceptable = spec.mode == ResponseMode::Drain
+                                    ? (status >= 200 && status < 300)
+                                    : status == 200;
         if (!acceptable) {
             // 204 / 304 / 3xx（没有 Location）/ 4xx / 5xx 都不是合法的成功应答。
             result = fail(HttpFailure::Status, "上游状态码 " + std::to_string(status),
                           static_cast<long>(status));
+            break;
+        }
+
+        if (spec.mode == ResponseMode::Sse) {
+            std::wstring content_type;
+            if (!query_header_string(request, WINHTTP_QUERY_CONTENT_TYPE, content_type)) {
+                result = fail(HttpFailure::Receive,
+                              "SSE 响应缺少 Content-Type: text/event-stream",
+                              static_cast<long>(status));
+                break;
+            }
+            std::string content_type_error;
+            if (!validate_sse_content_type(content_type, content_type_error)) {
+                result = fail(HttpFailure::Receive, content_type_error, static_cast<long>(status));
+                break;
+            }
+
+            SseParser parser;
+            bool stream_done = false;
+            bool stream_failed = false;
+            bool stopped_by_callback = false;
+            for (;;) {
+                reset_flags(*ctx, request);
+                if (::WinHttpQueryDataAvailable(request, nullptr) == FALSE) {
+                    DWORD const code = ::GetLastError();
+                    if (code != ERROR_IO_PENDING) {
+                        result = fail(classify(code, HttpFailure::Receive),
+                                      "读取 SSE 响应长度失败：" +
+                                          to_utf8_safe(last_error_text(code)));
+                        stream_failed = true;
+                        break;
+                    }
+                }
+                if (!finish_wait(wait_for(*ctx, kFlagDataAvailable, deadline, abort),
+                                 HttpFailure::Receive, "读取 SSE 响应长度")) {
+                    stream_failed = true;
+                    break;
+                }
+
+                DWORD const available = read_available(*ctx);
+                if (available == 0) {
+                    stream_done = true;
+                    break;
+                }
+                DWORD const want = available < kSseReadChunkBytes ? available : kSseReadChunkBytes;
+                unsigned char* const scratch = prepare_read_scratch(*ctx, want);
+                reset_flags(*ctx, request);
+                if (::WinHttpReadData(request, scratch, want, nullptr) == FALSE) {
+                    DWORD const code = ::GetLastError();
+                    if (code != ERROR_IO_PENDING) {
+                        result = fail(classify(code, HttpFailure::Receive),
+                                      "读取 SSE 响应失败：" +
+                                          to_utf8_safe(last_error_text(code)));
+                        stream_failed = true;
+                        break;
+                    }
+                }
+                if (!finish_wait(wait_for(*ctx, kFlagReadComplete, deadline, abort),
+                                 HttpFailure::Receive, "读取 SSE 响应")) {
+                    stream_failed = true;
+                    break;
+                }
+                DWORD const read = read_bytes_read(*ctx);
+                if (read == 0) {
+                    stream_done = true;
+                    break;
+                }
+                // 任何字节（包括注释心跳）都算这一条流还活着；下一次等待重新获得完整 45 秒。
+                deadline = now_ms() + kSseIdleTimeoutMs;
+                SseAction action = SseAction::Continue;
+                try {
+                    action = parser.feed(
+                        std::string_view(reinterpret_cast<char const*>(scratch),
+                                         static_cast<std::size_t>(read)),
+                        *spec.on_sse_data);
+                } catch (...) {
+                    // 回调是可替换的用户代码；抛出时也要走正常收尾，关掉在途句柄并归还上下文。
+                    result = fail(HttpFailure::Internal, "SSE 数据回调抛出异常",
+                                  static_cast<long>(status));
+                    stream_failed = true;
+                    break;
+                }
+                if (action == SseAction::Stop) {
+                    stopped_by_callback = true;
+                    break;
+                }
+                if (action == SseAction::Failed) {
+                    result = fail(parser.failure, parser.error, static_cast<long>(status));
+                    stream_failed = true;
+                    break;
+                }
+            }
+            if (stream_failed) {
+                break;
+            }
+            if (!stopped_by_callback) {
+                if (!stream_done) {
+                    result = timeout_error();
+                    break;
+                }
+                if (parser.finish() == SseAction::Failed) {
+                    result = fail(parser.failure, parser.error, static_cast<long>(status));
+                    break;
+                }
+            }
+            result.status = static_cast<long>(status);
+            result.ok = true;
+            result.failure = HttpFailure::None;
             break;
         }
 
@@ -676,7 +1040,7 @@ HttpResult run_request(std::wstring const& url, RequestSpec const& spec, HttpLim
 
             DWORD const read = read_bytes_read(*ctx);
             if (read > 0) {
-                if (spec.keep_body) {
+                if (spec.mode == ResponseMode::FullBody) {
                     body.append(reinterpret_cast<char const*>(scratch),
                                 static_cast<std::size_t>(read));
                 } else {
@@ -696,17 +1060,17 @@ HttpResult run_request(std::wstring const& url, RequestSpec const& spec, HttpLim
             break;
         }
         if (!body_done) {
-            result = budget_error();
+            result = timeout_error();
             break;
         }
 
-        if (spec.keep_body && body.empty()) {
+        if (spec.mode == ResponseMode::FullBody && body.empty()) {
             result = fail(HttpFailure::Empty, "响应正文是空的");
             break;
         }
         result.ok = true;
         result.failure = HttpFailure::None;
-        if (spec.keep_body) {
+        if (spec.mode == ResponseMode::FullBody) {
             result.body = std::move(body);
         }
         break;
@@ -735,7 +1099,25 @@ HttpResult http_post(std::wstring const& url, std::string const& body, HttpLimit
     spec.body = body;
     spec.content_type = L"application/json";
     spec.follow_redirects = false;  // 指令只能回到保存的那份地址
-    spec.keep_body = false;         // 2xx 就是“收下了”，正文读掉丢弃
+    spec.mode = ResponseMode::Drain;  // 2xx 就是“收下了”，正文读掉丢弃
+    return run_request(url, spec, limits, abort);
+}
+
+HttpResult http_sse(std::wstring const& url,
+                    std::function<bool(std::string_view)> const& on_data,
+                    std::atomic<bool> const* abort) {
+    if (!on_data) {
+        return fail(HttpFailure::Internal, "缺少 SSE 数据回调");
+    }
+    RequestSpec spec;
+    spec.accept = L"text/event-stream";
+    spec.follow_redirects = false;  // SSE 必须来自保存的原地址，不能跟着 3xx 换源
+    spec.mode = ResponseMode::Sse;
+    spec.on_sse_data = &on_data;
+    HttpLimits limits;
+    limits.timeout_ms = kSseIdleTimeoutMs;
+    limits.max_body_bytes = kMaxBodyBytes;
+    limits.max_redirects = 0;
     return run_request(url, spec, limits, abort);
 }
 

@@ -2408,6 +2408,10 @@ public:
         std::lock_guard<std::mutex> guard(record_mutex_);
         return last_content_type_;
     }
+    std::string last_accept() const {
+        std::lock_guard<std::mutex> guard(record_mutex_);
+        return last_accept_;
+    }
     int request_count() const {
         std::lock_guard<std::mutex> guard(record_mutex_);
         return request_count_;
@@ -2447,6 +2451,7 @@ private:
     std::wstring last_path_;
     std::string last_body_;
     std::string last_content_type_;
+    std::string last_accept_;
     int request_count_ = 0;
     std::vector<std::string> post_bodies_;
     unsigned first_post_delay_ms_ = 0;
@@ -2529,6 +2534,7 @@ private:
         // 头部读完再按 Content-Length 把正文读全：POST 的指令正文可能超过一次 recv，
         // 而且“原样送达”正是这些用例要核对的东西。
         std::string content_type;
+        std::string accept;
         std::string body;
         std::size_t const head_end = request.find("\r\n\r\n");
         if (head_end != std::string::npos) {
@@ -2544,6 +2550,14 @@ private:
                 content_type = head.substr(value_at, value_end == std::string::npos
                                                         ? std::string::npos
                                                         : value_end - value_at);
+            }
+            std::size_t const accept_at = lower.find("accept:");
+            if (accept_at != std::string::npos) {
+                std::size_t const value_at = accept_at + 7;
+                std::size_t const value_end = head.find("\r\n", value_at);
+                accept = head.substr(value_at, value_end == std::string::npos
+                                                    ? std::string::npos
+                                                    : value_end - value_at);
             }
             std::size_t wanted = 0;
             std::size_t const length_at = lower.find("content-length:");
@@ -2567,6 +2581,7 @@ private:
             last_path_ = wide_from_utf8(path);
             last_body_ = body;
             last_content_type_ = content_type;
+            last_accept_ = accept;
             ++request_count_;
             if (method == "POST") {
                 first_post = post_bodies_.empty();
@@ -2614,6 +2629,189 @@ private:
             std::string const head =
                 "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             send_all(client, head);
+            return;
+        }
+
+        if (path == "/sse-ok") {
+            std::string const head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                "Connection: close\r\n\r\n";
+            std::string const body =
+                ": heartbeat\n\n"
+                "data: {\"version\":1,\"type\":\"menu.snapshot\",\"epoch\":\"e1\"}"
+                "\n\n";
+            if (send_all(client, head)) {
+                send_all(client, body);
+            }
+            return;
+        }
+        if (path == "/sse-chunked") {
+            // 每个字节一个 HTTP chunk，连 BOM、CRLF、UTF-8 与注释心跳都被网络分片切开。
+            std::string const head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=UTF-8\r\n"
+                "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            std::string const payload =
+                "\xEF\xBB\xBF"
+                ": heartbeat\r\n"
+                "data: {\"version\":1,\"type\":\"menu.snapshot\",\"epoch\":\"ep-1\","
+                "\"revision\":0,\"streamId\":\"st-1\",\"menus\":[]}\r\n\r\n"
+                "data: {\"version\":1,\"type\":\"command.result\",\"requestId\":\"rq-1\","
+                "\"status\":\"committed\",\"revision\":1,\"message\":\"\xE5\xB7\xB2\xE6\x8F\x90\xE4\xBA\xA4 \xE2\x9C\x85\"}\n\n"
+                ": another heartbeat\r\r"
+                "data: {\"version\":1,\"type\":\"menu.snapshot\",\"epoch\":\"ep-1\","
+                "\"revision\":2,\"streamId\":\"st-1\",\"menus\":[]}\r\r";
+            if (!send_all(client, head)) {
+                return;
+            }
+            for (char const raw : payload) {
+                if (stop_.load()) {
+                    return;
+                }
+                std::string chunk = "1\r\n";
+                chunk.push_back(raw);
+                chunk += "\r\n";
+                if (!send_all(client, chunk)) {
+                    return;
+                }
+            }
+            send_all(client, "0\r\n\r\n");
+            return;
+        }
+        if (path == "/sse-streaming") {
+            std::string const head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                "Connection: close\r\n\r\n";
+            if (!send_all(client, head)) {
+                return;
+            }
+            if (!send_all(client, "data: first\n\n")) {
+                return;
+            }
+            for (int slept = 0; slept < 800 && !stop_.load(); slept += 50) {
+                ::Sleep(50);
+            }
+            if (!stop_.load()) {
+                send_all(client, "data: second\n\n");
+            }
+            return;
+        }
+        if (path == "/sse-hold") {
+            std::string const head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                "Connection: close\r\n\r\n";
+            if (!send_all(client, head) || !send_all(client, "data: hold\n\n")) {
+                return;
+            }
+            for (int slept = 0; slept < 10000 && !stop_.load(); slept += 20) {
+                ::Sleep(20);
+            }
+            return;
+        }
+        if (path == "/sse-hang") {
+            std::string const head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                "Connection: close\r\n\r\n";
+            if (!send_all(client, head) || !send_all(client, "data: first\n\n")) {
+                return;
+            }
+            for (int round = 0; round < 100 && !stop_.load(); ++round) {
+                if (!send_all(client, ": heartbeat\n\n")) {
+                    return;
+                }
+                ::Sleep(50);
+            }
+            return;
+        }
+        if (path == "/sse-wrong-type") {
+            std::string const head =
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                "Content-Length: 2\r\nConnection: close\r\n\r\n";
+            if (send_all(client, head)) {
+                send_all(client, "{}");
+            }
+            return;
+        }
+        if (path == "/sse-bad-charset") {
+            std::string const head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-16\r\n"
+                "Content-Length: 0\r\nConnection: close\r\n\r\n";
+            send_all(client, head);
+            return;
+        }
+        if (path == "/sse-404") {
+            std::string const head =
+                "HTTP/1.1 404 Not Found\r\nContent-Type: text/event-stream\r\n"
+                "Content-Length: 0\r\nConnection: close\r\n\r\n";
+            send_all(client, head);
+            return;
+        }
+        if (path == "/sse-redirect") {
+            std::string const head =
+                "HTTP/1.1 302 Found\r\nLocation: /sse-ok\r\nContent-Length: 0\r\n"
+                "Connection: close\r\n\r\n";
+            send_all(client, head);
+            return;
+        }
+        if (path == "/sse-invalid-utf8") {
+            std::string const head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                "Connection: close\r\n\r\n";
+            std::string body = "data: ";
+            body.push_back(static_cast<char>(0xFF));
+            body.push_back(static_cast<char>(0xFE));
+            body += "\n\n";
+            if (send_all(client, head)) {
+                send_all(client, body);
+            }
+            return;
+        }
+        if (path == "/sse-incomplete") {
+            std::string const head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                "Connection: close\r\n\r\n";
+            if (send_all(client, head)) {
+                send_all(client, "data: {\"version\":1}\n");
+            }
+            return;
+        }
+        if (path == "/sse-limit-exact") {
+            std::string const head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                "Connection: close\r\n\r\n";
+            if (!send_all(client, head) || !send_all(client, "data: ")) {
+                return;
+            }
+            if (!send_all(client, std::string(kMaxBodyBytes, 'a'))) {
+                return;
+            }
+            send_all(client, "\n\n");
+            return;
+        }
+        if (path == "/sse-limit-multiline-exact") {
+            std::string const head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                "Connection: close\r\n\r\n";
+            if (!send_all(client, head) || !send_all(client, "data: ")) {
+                return;
+            }
+            if (!send_all(client, std::string(kMaxBodyBytes - 2, 'a')) ||
+                !send_all(client, "\ndata: b\n\n")) {
+                return;
+            }
+            return;
+        }
+        if (path == "/sse-limit-multiline-overflow") {
+            // 第二行 data 恰好 1 MiB：单行本身不超限，但与第一行拼接后超限。
+            std::string const head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                "Connection: close\r\n\r\n";
+            if (!send_all(client, head) || !send_all(client, "data: a\ndata: ")) {
+                return;
+            }
+            if (!send_all(client, std::string(kMaxBodyBytes, 'b'))) {
+                return;
+            }
+            send_all(client, "\n\n");
             return;
         }
 
@@ -2967,6 +3165,220 @@ TEST(http_get_abort_mid_read_keeps_context_and_buffer_alive) {
         // 给迟到的回调一点时间：它们必须落在还活着的上下文上。
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
+}
+
+TEST(http_sse_parses_chunked_utf8_line_endings_and_heartbeats) {
+    LoopbackServer server;
+    std::string error;
+    CHECK(server.start(error));
+
+    std::vector<std::string> events;
+    HttpResult const result = http_sse(server.url(L"/sse-chunked"), [&](std::string_view data) {
+        events.emplace_back(data);
+        return true;
+    });
+
+    CHECK(result.ok);
+    CHECK(result.failure == HttpFailure::None);
+    CHECK_EQ(result.status, 200L);
+    CHECK_EQ(server.last_method(), std::wstring(L"GET"));
+    CHECK(server.last_accept().find("text/event-stream") != std::string::npos);
+    CHECK_EQ(events.size(), 3u);
+    CHECK_EQ(events[0],
+             std::string("{\"version\":1,\"type\":\"menu.snapshot\",\"epoch\":\"ep-1\","
+                         "\"revision\":0,\"streamId\":\"st-1\",\"menus\":[]}"));
+    CHECK_EQ(events[1],
+             std::string("{\"version\":1,\"type\":\"command.result\","
+                         "\"requestId\":\"rq-1\",\"status\":\"committed\","
+                         "\"revision\":1,\"message\":\"已提交 ✅\"}"));
+    CHECK_EQ(events[2],
+             std::string("{\"version\":1,\"type\":\"menu.snapshot\",\"epoch\":\"ep-1\","
+                         "\"revision\":2,\"streamId\":\"st-1\",\"menus\":[]}"));
+}
+
+TEST(http_sse_streams_events_before_eof) {
+    LoopbackServer server;
+    std::string error;
+    CHECK(server.start(error));
+
+    long long const started = tick_ms();
+    long long first_at = 0;
+    std::vector<std::string> events;
+    HttpResult const result = http_sse(server.url(L"/sse-streaming"), [&](std::string_view data) {
+        if (events.empty()) {
+            first_at = tick_ms() - started;
+        }
+        events.emplace_back(data);
+        return true;
+    });
+    long long const elapsed = tick_ms() - started;
+
+    CHECK(result.ok);
+    CHECK_EQ(events.size(), 2u);
+    if (events.size() == 2u) {
+        CHECK_EQ(events[0], std::string("first"));
+        CHECK_EQ(events[1], std::string("second"));
+    }
+    CHECK(elapsed >= 700);
+    // 第一条事件在服务端关闭连接之前就到回调；整段读完才一起派发会在这里红。
+    CHECK(first_at + 300 < elapsed);
+}
+
+TEST(http_sse_stops_immediately_when_callback_returns_false) {
+    LoopbackServer server;
+    std::string error;
+    CHECK(server.start(error));
+
+    int calls = 0;
+    long long const started = tick_ms();
+    HttpResult const result = http_sse(server.url(L"/sse-hold"), [&](std::string_view data) {
+        CHECK_EQ(data, std::string("hold"));
+        ++calls;
+        return false;
+    });
+    long long const elapsed = tick_ms() - started;
+
+    CHECK(result.ok);
+    CHECK(result.failure == HttpFailure::None);
+    CHECK_EQ(result.status, 200L);
+    CHECK_EQ(calls, 1);
+    CHECK(elapsed < 1000);
+}
+
+TEST(http_sse_abort_cancels_promptly) {
+    LoopbackServer server;
+    std::string error;
+    CHECK(server.start(error));
+
+    auto abort = std::make_shared<std::atomic<bool>>(false);
+    std::atomic<bool> saw_first{false};
+    HttpResult result;
+    std::thread worker([&] {
+        result = http_sse(server.url(L"/sse-hang"),
+                          [&](std::string_view data) {
+                              if (data == "first") {
+                                  saw_first.store(true);
+                              }
+                              return true;
+                          },
+                          abort.get());
+    });
+    for (int waited = 0; waited < 200 && !saw_first.load(); ++waited) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    bool const reached_stream = saw_first.load();
+    long long const cancel_started = tick_ms();
+    abort->store(true);
+    worker.join();
+    long long const cancel_elapsed = tick_ms() - cancel_started;
+
+    CHECK(reached_stream);
+    CHECK(!result.ok);
+    CHECK(result.failure == HttpFailure::Aborted);
+    CHECK(cancel_elapsed <= 1500);
+}
+
+TEST(http_sse_rejects_redirect_status_content_type_and_bad_charset) {
+    LoopbackServer server;
+    std::string error;
+    CHECK(server.start(error));
+
+    int calls = 0;
+    auto callback = [&](std::string_view) {
+        ++calls;
+        return true;
+    };
+
+    HttpResult const wrong_type = http_sse(server.url(L"/sse-wrong-type"), callback);
+    CHECK(!wrong_type.ok);
+    CHECK(wrong_type.failure == HttpFailure::Receive);
+    CHECK_EQ(wrong_type.status, 200L);
+
+    HttpResult const bad_charset = http_sse(server.url(L"/sse-bad-charset"), callback);
+    CHECK(!bad_charset.ok);
+    CHECK(bad_charset.failure == HttpFailure::Receive);
+    CHECK_EQ(bad_charset.status, 200L);
+
+    HttpResult const not_found = http_sse(server.url(L"/sse-404"), callback);
+    CHECK(!not_found.ok);
+    CHECK(not_found.failure == HttpFailure::Status);
+    CHECK_EQ(not_found.status, 404L);
+
+    HttpResult const redirect = http_sse(server.url(L"/sse-redirect"), callback);
+    CHECK(!redirect.ok);
+    CHECK(redirect.failure == HttpFailure::Redirect);
+    CHECK_EQ(redirect.status, 302L);
+
+    // 302 没有被跟随：四个请求各只碰了一次网络。
+    CHECK_EQ(server.request_count(), 4);
+    CHECK_EQ(calls, 0);
+}
+
+TEST(http_sse_rejects_invalid_utf8_and_truncated_events) {
+    LoopbackServer server;
+    std::string error;
+    CHECK(server.start(error));
+
+    int calls = 0;
+    auto callback = [&](std::string_view) {
+        ++calls;
+        return true;
+    };
+
+    HttpResult const invalid = http_sse(server.url(L"/sse-invalid-utf8"), callback);
+    CHECK(!invalid.ok);
+    CHECK(invalid.failure == HttpFailure::Receive);
+    CHECK_EQ(invalid.status, 200L);
+
+    HttpResult const incomplete = http_sse(server.url(L"/sse-incomplete"), callback);
+    CHECK(!incomplete.ok);
+    CHECK(incomplete.failure == HttpFailure::Receive);
+    CHECK_EQ(incomplete.status, 200L);
+    CHECK_EQ(calls, 0);
+
+    HttpResult const thrown = http_sse(server.url(L"/sse-ok"), [](std::string_view) -> bool {
+        throw 1;
+    });
+    CHECK(!thrown.ok);
+    CHECK(thrown.failure == HttpFailure::Internal);
+    CHECK_EQ(thrown.status, 200L);
+}
+
+TEST(http_sse_enforces_per_event_data_limit_including_multiline_boundary) {
+    LoopbackServer server;
+    std::string error;
+    CHECK(server.start(error));
+
+    std::string exact;
+    HttpResult const single = http_sse(server.url(L"/sse-limit-exact"),
+                                       [&](std::string_view data) {
+                                           exact.assign(data.data(), data.size());
+                                           return true;
+                                       });
+    CHECK(single.ok);
+    CHECK_EQ(exact.size(), kMaxBodyBytes);
+
+    std::string joined;
+    HttpResult const multiline = http_sse(server.url(L"/sse-limit-multiline-exact"),
+                                          [&](std::string_view data) {
+                                              joined.assign(data.data(), data.size());
+                                              return true;
+                                          });
+    CHECK(multiline.ok);
+    CHECK_EQ(joined.size(), kMaxBodyBytes);
+    if (joined.size() == kMaxBodyBytes) {
+        CHECK_EQ(joined[kMaxBodyBytes - 2], '\n');
+    }
+
+    bool called = false;
+    HttpResult const overflow = http_sse(server.url(L"/sse-limit-multiline-overflow"),
+                                         [&](std::string_view) {
+                                             called = true;
+                                             return true;
+                                         });
+    CHECK(!overflow.ok);
+    CHECK(overflow.failure == HttpFailure::TooLarge);
+    CHECK(!called);
 }
 
 // ---- 检查器：机器可读输出与 stdin 管道 -------------------------------------

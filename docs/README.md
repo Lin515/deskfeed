@@ -6,7 +6,7 @@
 | --- | --- |
 | [protocol.md](protocol.md) | 快照协议 v1：字段表（含生产端菜单）、容量边界、严格校验、完整替换、失效/恢复/到期、启动行为、指令回传 |
 | [lifecycle.md](lifecycle.md) | 命令行（含 `--frame-mailbox`）、单实例仲裁、控制通道（含动作请求）、配置事务的失败顺序、URL 持久化与 PID 不持久化、绑定代次、退出码、`--wait-exit-ms` 与“等到实例真的退出”、`--inspect` |
-| [http.md](http.md) | 取数实现：墙钟预算、手工有界重定向、禁降级、200 才接纳、正文上限、错误分类；指令回传的 POST 规则 |
+| [http.md](http.md) | 快照取数与菜单 SSE/指令回传实现：墙钟预算与 45 秒空闲截止、手工有界重定向、禁降级、200 才接纳、正文/事件上限、SSE 分帧与 UTF-8、错误分类及 POST 规则 |
 | [configuration.md](configuration.md) | 设置文件位置与键（含 `[window]` 与 `[taskbar]`）、默认值、原子且不丢其它键的写入、脱敏、隔离开关 |
 | [testing.md](testing.md) | 构建与测试、CTest 用例、离线检查器、mock 生产端、**安全验收流程**，以及各检查点的验证证据 |
 | [building.md](building.md) | 工具链要求、配置/构建/测试命令、产物与交付边界、tag 发布流程 |

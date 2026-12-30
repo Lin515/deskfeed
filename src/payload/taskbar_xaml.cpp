@@ -779,7 +779,7 @@ bool ensure_menu_class_locked() {
 void run_taskbar_menu(HWND owner, HMENU menu, POINT position, ProducerMenu& producer_menu) {
     ::AppendMenuW(menu, MF_STRING, kMenuRefreshId, L"立即刷新读数");
     ::AppendMenuW(menu, MF_STRING, kMenuShowWidgetId, L"打开桌面悬浮窗");
-    // 两项之后：分隔线 + 生产端菜单（多个根按快照顺序）。没有菜单时连分隔线一起不出现。
+    // 两项之后：分隔线 + 生产端菜单（多个根按主进程下发的顺序）。没有菜单时连分隔线一起不出现。
     std::vector<Menu> menus;
     {
         std::lock_guard<std::mutex> guard(g_menu_model_mutex);

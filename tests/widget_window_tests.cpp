@@ -135,16 +135,16 @@ deskfeed::Frame content_frame(std::size_t items) {
 // 生产端菜单叶子的命令号起点（与 src/widget/window.cpp 的 kCmdProducerBase 一致）。
 constexpr UINT kCmdProducerBase = 20000;
 
-// 带一棵生产端菜单的一帧：根 `gpt-accounts` 下两个叶子，第一个 √，第二个置灰。
+// 带一棵生产端菜单的一帧：根 `example-menu` 下两个叶子，第一个 √，第二个置灰。
 deskfeed::Frame content_frame_with_menu() {
     deskfeed::Frame frame = content_frame(2);
     deskfeed::Menu menu;
-    menu.id = "gpt-accounts";
-    menu.label = "切换 GPT 账号";
+    menu.id = "example-menu";
+    menu.label = "示例菜单";
     menu.children.push_back(
-        deskfeed::MenuNode{"gpt-acc-1", "主号", "Switch GPT acc-1", true, true, {}});
+        deskfeed::MenuNode{"example-1", "项目 A", "Run example 1", true, true, {}});
     menu.children.push_back(
-        deskfeed::MenuNode{"gpt-acc-2", "备用号", "Switch GPT acc-2", false, false, {}});
+        deskfeed::MenuNode{"example-2", "项目 B", "Run example 2", false, false, {}});
     frame.menus.push_back(std::move(menu));
     return frame;
 }
@@ -1428,11 +1428,11 @@ void test_context_menu_stays_above_the_widget_through_the_topmost_guard() {
     check(state.hidden_saves == 0, "cancelling the menu (and the repeated request) never hides");
     // 生产端菜单：叶子点中之后转交的三样东西必须原样（窗口不解释、不改写指令）。
     check(state.menu_commands == 1, "a producer menu leaf is forwarded exactly once");
-    check(state.menu_command_id == std::wstring(L"gpt-accounts"),
+    check(state.menu_command_id == std::wstring(L"example-menu"),
           "the forwarded menu root id is the producer's own id");
-    check(state.menu_command_node == std::wstring(L"gpt-acc-1"),
+    check(state.menu_command_node == std::wstring(L"example-1"),
           "the forwarded node id is the producer's own id");
-    check(state.menu_command_text == std::wstring(L"Switch GPT acc-1"),
+    check(state.menu_command_text == std::wstring(L"Run example 1"),
           "the forwarded command is the producer's text, verbatim");
     check(state.open_log_calls == 1, "the open-log item delegates once to the master");
 

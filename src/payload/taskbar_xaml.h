@@ -40,7 +40,8 @@ void taskbar_xaml_set_screen_config(bool configured, std::vector<std::wstring> c
 
 // 主进程发布的生产端菜单（显示帧 v3）：整份替换，右键菜单**每次弹出前**按它重建。
 // 负载只画与转发（点中一项时把根 id、节点 id、指令原文交给主进程），不解释语义、不碰网络。
-// 取数失败/过期期间帧里仍然带着上一份菜单，所以这里不需要区分“有没有读数”。
+// 打开着的菜单收到新帧时，按根/节点 id 就地刷新叶子的勾选、置灰、指令与 keepOpen，不重建布局。
+// 菜单树由主进程与读数合成进同一份显示帧，不依赖读数健康；这里不需要区分“有没有读数”。
 void taskbar_xaml_set_menus(std::vector<deskfeed::Menu> const& menus);
 
 // 拆除：摘块 → 收悬停与菜单 → 退休钩子（等静止证明）。返回 false 表示**有一条证明没拿到**，

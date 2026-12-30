@@ -110,4 +110,3 @@ revision，所以单独比较“已发布的配置”是否变化；变化时即
 - 每个 pending 有超时（POST 预算 5 s，202 后等结果 30 s）；POST 只认 202，结果只认当前连接的 `requestId`；失败/未知只通过托盘气泡给通用反馈（无托盘时仅保留状态并记日志），不篡改菜单、不乐观翻勾。
 - 显示合成：`current_effective_menus()` 在断线时把所有节点置灰、pending 叶子禁用；菜单变化有自己的 `menu_view_serial_`，与读数 `health_.revision()` 分开触发显示帧重发。
 - `--inspect` 只暴露脱敏 `menuUrl`、`menuConfigured`、`menuGeneration`、`menuConnection`、`menuRevision`、`menuPendingCount`、`menuFeedback`（仅 status 或 null）与 `menuRootCount`；不暴露 streamId、菜单内容、command 或原始消息。
-- 测试专用入口：`deskfeed.exe --menu-click <menu-id> <item-id> --scope <S> --headless` 只转发 `ControlOp::MenuCommand`（不启动实例），主进程仍按当前树校验；退出码 0 已接受、2 用法错误、5 无实例/IPC、6 被拒绝。

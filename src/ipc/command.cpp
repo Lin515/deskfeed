@@ -51,6 +51,7 @@ bool parse_i64(std::wstring const& text, long long& out) {
 bool command_parse(std::vector<std::wstring> const& args, Command& out, std::wstring& error) {
     Command command;
     int primary = 0;  // 已经出现过几种“主命令”
+    bool has_menu_url = false;
     for (std::size_t index = 0; index < args.size(); ++index) {
         std::wstring const& arg = args[index];
         if (arg == L"-h" || arg == L"--help" || arg == L"/?") {
@@ -67,6 +68,14 @@ bool command_parse(std::vector<std::wstring> const& args, Command& out, std::wst
             command.url = value;
             command.has_url = true;
             ++primary;
+        } else if (arg == L"--menu-url") {
+            std::wstring value;
+            if (!take_value(args, index, value)) {
+                error = L"--menu-url 后面要跟菜单源地址";
+                return false;
+            }
+            command.menu_url = value;
+            has_menu_url = true;
         } else if (arg == L"--pid") {
             std::wstring value;
             if (!take_value(args, index, value)) {
@@ -168,6 +177,15 @@ bool command_parse(std::vector<std::wstring> const& args, Command& out, std::wst
         error = L"--url 的地址不能是空字符串";
         return false;
     }
+    if (has_menu_url && command.menu_url.empty()) {
+        // 清空菜单源的方式是省略 --menu-url；显式空地址与 --url 一样属于写错了。
+        error = L"--menu-url 的地址不能是空字符串";
+        return false;
+    }
+    if (has_menu_url && !command.has_url) {
+        error = L"--menu-url 必须与 --url 一起使用";
+        return false;
+    }
     if (command.has_pid && !command.has_url) {
         error = L"--pid 必须与 --url 一起使用";
         return false;
@@ -215,6 +233,8 @@ std::string command_usage() {
         "  --quit                    无条件正常退出运行中的实例\n"
         "  --inspect, --dump-state   查询运行中的实例并打印一行 JSON\n"
         "  --poll-ms / --retry-ms / --timeout-ms <毫秒>   随 --url 一起提交调度配置\n"
+        "  --menu-url \"<URL>\"       随 --url 一起提交独立的菜单源地址（可与快照地址不同源）；\n"
+        "                            省略即清空已保存的菜单源；没有菜单源时不连接菜单源\n"
         "  --scope <名字>            使用隔离的实例命名空间（测试用；别名 --test-instance）\n"
         "                            环境变量 DESKFEED_SCOPE / DESKFEED_TEST_INSTANCE 同义，\n"
         "                            命令行优先；实例名只允许字母、数字、连字符与下划线，最长 32\n"

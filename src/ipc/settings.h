@@ -16,6 +16,8 @@ namespace deskfeed {
 
 struct SourceSettings {
     std::wstring url;
+    // `[menu] url`：独立的菜单源地址。空表示没有菜单源（不建立菜单连接）。
+    std::wstring menu_url;
     long long poll_ms = 0;     // 0 表示没配置
     long long retry_ms = 0;
     long long timeout_ms = 0;

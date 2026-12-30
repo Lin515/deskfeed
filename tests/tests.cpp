@@ -772,6 +772,34 @@ TEST(command_basic_forms) {
     CHECK_EQ(command.wait_exit_ms, 1UL);
 }
 
+TEST(command_menu_url_requires_url_and_omission_clears) {
+    Command command;
+    std::wstring error;
+
+    // 菜单源与快照源可以不同源；菜单参数顺序不影响结果。
+    CHECK(command_parse({L"--url", L"http://snap/snapshot", L"--menu-url",
+                         L"http://menu/events"},
+                        command, error));
+    CHECK(command.kind == CommandKind::Apply);
+    CHECK_EQ(command.url, std::wstring(L"http://snap/snapshot"));
+    CHECK_EQ(command.menu_url, std::wstring(L"http://menu/events"));
+
+    CHECK(command_parse({L"--menu-url", L"http://menu/events", L"--url",
+                         L"http://snap/snapshot"},
+                        command, error));
+    CHECK_EQ(command.menu_url, std::wstring(L"http://menu/events"));
+
+    // 省略 --menu-url 表示清空菜单源：解析结果为空，调用方据此写回空值。
+    CHECK(command_parse({L"--url", L"http://snap/snapshot"}, command, error));
+    CHECK(command.menu_url.empty());
+
+    // --menu-url 必须与 --url 一起使用；显式空地址与 --url 一样拒绝。
+    CHECK(!command_parse({L"--menu-url", L"http://menu/events"}, command, error));
+    CHECK(!command_parse({L"--url", L"http://snap/snapshot", L"--menu-url"}, command, error));
+    CHECK(!command_parse({L"--url", L"http://snap/snapshot", L"--menu-url", L""}, command, error));
+    CHECK(!command_parse({L"--quit", L"--menu-url", L"http://menu/events"}, command, error));
+}
+
 TEST(command_rejects_bad_forms) {
     Command command;
     std::wstring error;
@@ -1033,7 +1061,59 @@ TEST(settings_missing_file_is_empty) {
     SettingsFile settings(path);
     CHECK(settings.load(error));
     CHECK(settings.read_source().url.empty());
+    CHECK(settings.read_source().menu_url.empty());
     CHECK_EQ(settings.read_source().poll_ms, 0LL);
+}
+
+TEST(settings_menu_url_is_independent_from_source_url) {
+    std::wstring const directory = temp_directory();
+    std::wstring const path = directory + L"\\settings.ini";
+    std::wstring error;
+
+    std::string const original =
+        "[source]\r\nurl=http://snap/snapshot\r\npoll_ms=1000\r\n"
+        "[menu]\r\nurl=http://menu/stream?token=a%20b\r\n"
+        "[window]\r\nhidden=true\r\n";
+    CHECK(write_file_bytes(path, original, error));
+
+    SettingsFile settings(path);
+    CHECK(settings.load(error));
+    SourceSettings const source = settings.read_source();
+    CHECK_EQ(source.url, std::wstring(L"http://snap/snapshot"));
+    CHECK_EQ(source.menu_url, std::wstring(L"http://menu/stream?token=a%20b"));
+    CHECK_EQ(source.poll_ms, 1000LL);
+
+    // 按主进程的写入路径改 [menu] url：只动这一行，快照地址与其它栏目原样保留。
+    SettingsFile candidate = settings;
+    bool changed = false;
+    CHECK(candidate.set(L"menu", L"url", L"http://other/menu", &changed, error));
+    CHECK(changed);
+    CHECK(candidate.save_as(path, error));
+    std::string written;
+    bool exists = false;
+    CHECK(read_file_bytes(path, written, exists, error));
+    CHECK(exists);
+    CHECK(written.find("url=http://other/menu") != std::string::npos);
+    CHECK(written.find("url=http://snap/snapshot") != std::string::npos);
+    CHECK(written.find("poll_ms=1000") != std::string::npos);
+    CHECK(written.find("hidden=true") != std::string::npos);
+
+    SettingsFile reloaded(path);
+    CHECK(reloaded.load(error));
+    CHECK_EQ(reloaded.read_source().url, std::wstring(L"http://snap/snapshot"));
+    CHECK_EQ(reloaded.read_source().menu_url, std::wstring(L"http://other/menu"));
+
+    // 显式写空 = 清空菜单源（键保留为空值），快照地址不受影响。
+    CHECK(reloaded.set(L"menu", L"url", L"", &changed, error));
+    CHECK(changed);
+    CHECK(reloaded.save_as(path, error));
+    SettingsFile cleared(path);
+    CHECK(cleared.load(error));
+    CHECK(cleared.read_source().menu_url.empty());
+    CHECK_EQ(cleared.read_source().url, std::wstring(L"http://snap/snapshot"));
+
+    delete_file(path);
+    ::RemoveDirectoryW(directory.c_str());
 }
 
 // ---- 打开日志 --------------------------------------------------------------

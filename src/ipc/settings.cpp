@@ -315,6 +315,9 @@ SourceSettings SettingsFile::read_source() const {
     if (get(L"source", L"url", text)) {
         source.url = text;
     }
+    if (get(L"menu", L"url", text)) {
+        source.menu_url = text;
+    }
     source.poll_ms = get_integer(L"source", L"poll_ms", 0);
     source.retry_ms = get_integer(L"source", L"retry_ms", 0);
     source.timeout_ms = get_integer(L"source", L"timeout_ms", 0);

@@ -17,6 +17,7 @@
 //   --frame-mailbox           按 scope 建隔离的显示邮箱（只给离线验收用，必须与 --scope 和
 //                             --headless / --no-inject 同时出现）
 //   --poll-ms / --retry-ms / --timeout-ms  随 URL 一起提交调度配置
+//   --menu-url <URL>          随 --url 一起提交独立的菜单源地址；省略即清空
 namespace deskfeed {
 
 enum class CommandKind {
@@ -35,6 +36,9 @@ struct Command {
     // 而去沿用磁盘上保存的地址。
     bool has_url = false;
     std::wstring url;   // Apply
+    // 独立的菜单源地址（`--menu-url`）。只与 `--url` 一起提交；省略表示没有菜单源，
+    // 提交时会把已保存的 `[menu] url` 清空。
+    std::wstring menu_url;
     bool has_pid = false;
     unsigned long pid = 0;  // Apply / QuitIfBound
 

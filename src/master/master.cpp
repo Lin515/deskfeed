@@ -620,7 +620,6 @@ private:
     void stop_menu_worker();
     void reap_menu_threads();
     void drain_menu_events();
-    void on_menu_incoming(std::unique_ptr<MenuIncoming> incoming);
     void drain_menu_post_outcomes();
     void handle_menu_snapshot(MenuEvent const& event);
     void handle_menu_result(MenuEvent const& event);
@@ -628,7 +627,7 @@ private:
     void pump_menu_pending(long long now);
     void request_menu_resync();
     void abort_menu_posts();
-    void clear_menu_state_for_source_change();
+    void reset_menu_session();
     bool menu_click_allowed(std::string const& menu_id, std::string const& item_id,
                             std::string const& command, wchar_t const** reason) const;
     void enqueue_menu_click(std::string const& menu_id, std::string const& item_id,
@@ -732,10 +731,8 @@ private:
     std::wstring menu_url_;
     std::uint64_t menu_generation_ = 0;
     MenuConnectionState menu_state_ = MenuConnectionState::Disabled;
-    bool menu_conn_has_snapshot_ = false;
     std::string menu_epoch_;
     std::string menu_stream_id_;
-    bool menu_has_revision_ = false;
     long long menu_revision_ = 0;
     std::vector<Menu> menu_menus_;
     std::vector<MenuPending> menu_pending_;
@@ -1124,7 +1121,7 @@ std::vector<MenuPendingKey> Master::current_pending_keys() const {
 }
 
 std::vector<Menu> Master::current_effective_menus() const {
-    bool const connected = menu_state_ == MenuConnectionState::Connected && menu_conn_has_snapshot_;
+    bool const connected = menu_state_ == MenuConnectionState::Connected;
     return effective_menus(menu_menus_, connected, current_pending_keys());
 }
 
@@ -1168,8 +1165,7 @@ bool Master::menu_click_allowed(std::string const& menu_id, std::string const& i
         if (reason != nullptr) *reason = L"实例正在退出";
         return false;
     }
-    if (menu_url_.empty() || menu_state_ != MenuConnectionState::Connected ||
-        !menu_conn_has_snapshot_) {
+    if (menu_state_ != MenuConnectionState::Connected) {
         if (reason != nullptr) *reason = L"菜单未连接";
         return false;
     }
@@ -1286,13 +1282,15 @@ void Master::process_menu_click(std::string const& menu_id, std::string const& i
 }
 
 void Master::handle_menu_snapshot(MenuEvent const& event) {
-    if (!menu_conn_has_snapshot_) {
-        menu_conn_has_snapshot_ = true;
+    // 只有新的 Connecting 标记才允许重新接纳首帧。作废连接队列中残留的事件不能恢复可用状态。
+    if (menu_state_ == MenuConnectionState::Disconnected || menu_state_ == MenuConnectionState::Disabled) {
+        return;
+    }
+    if (menu_state_ == MenuConnectionState::Connecting) {
         menu_state_ = MenuConnectionState::Connected;
         menu_epoch_ = event.epoch;
         menu_stream_id_ = event.stream_id;
         menu_revision_ = event.revision;
-        menu_has_revision_ = true;
         menu_menus_ = event.menus;
         touch_menu_view();
         log_format(L"menu: 已连接（revision %lld，%zu 棵菜单）", event.revision,
@@ -1300,27 +1298,6 @@ void Master::handle_menu_snapshot(MenuEvent const& event) {
         return;
     }
     if (event.stream_id != menu_stream_id_ || event.epoch != menu_epoch_) {
-        // 连接身份在连接内发生变化：先作废旧连接上的 pending 与交接队列、置灰菜单，
-        // 再重新同步；在收到新连接的首个完整 menu.snapshot 之前不允许任何点击。
-        for (MenuPending& pending : menu_pending_) {
-            if (pending.abort) {
-                pending.abort->store(true);
-            }
-        }
-        bool const had_pending = !menu_pending_.empty();
-        menu_pending_.clear();
-        if (had_pending) {
-            set_menu_feedback("unknown", std::string());
-        }
-        abort_menu_posts();
-        drop_pending_menu_clicks(L"菜单连接身份发生变化");
-        menu_conn_has_snapshot_ = false;
-        menu_state_ = MenuConnectionState::Disconnected;
-        menu_epoch_.clear();
-        menu_stream_id_.clear();
-        menu_has_revision_ = false;
-        menu_revision_ = 0;
-        touch_menu_view();
         log_line(L"menu: 同一连接的 epoch/streamId 发生变化，丢弃并重新同步");
         request_menu_resync();
         return;
@@ -1337,7 +1314,7 @@ void Master::handle_menu_snapshot(MenuEvent const& event) {
 }
 
 void Master::handle_menu_result(MenuEvent const& event) {
-    if (menu_state_ != MenuConnectionState::Connected || !menu_conn_has_snapshot_) {
+    if (menu_state_ != MenuConnectionState::Connected) {
         return;
     }
     auto found = menu_pending_.end();
@@ -1351,13 +1328,14 @@ void Master::handle_menu_result(MenuEvent const& event) {
         log_line(L"menu: 忽略没有对应 pending 的执行结果");
         return;
     }
+    if (event.revision > menu_revision_) {
+        log_line(L"menu: 回执引用尚未收到的菜单版本，重新同步");
+        request_menu_resync();
+        return;
+    }
     menu_pending_.erase(found);
     touch_menu_view();
     if (event.status == "committed" || event.status == "unchanged") {
-        if (event.status == "committed" && event.revision > menu_revision_) {
-            log_line(L"menu: 收到 committed 结果但还没见到新 revision 的全量菜单，重新同步");
-            request_menu_resync();
-        }
         clear_menu_feedback();
         log_format(L"menu: 指令完成（%s，revision %lld）",
                    wide_from_utf8(event.status).c_str(), event.revision);
@@ -1368,55 +1346,45 @@ void Master::handle_menu_result(MenuEvent const& event) {
                wide_from_utf8(event.status).c_str(), event.revision);
 }
 
-void Master::handle_menu_disconnected(std::string const& detail) {
-    MenuConnectionState const previous = menu_state_;
-    menu_conn_has_snapshot_ = false;
-    menu_state_ = menu_url_.empty() ? MenuConnectionState::Disabled
-                                    : MenuConnectionState::Disconnected;
-    bool const had_pending = !menu_pending_.empty();
-    if (had_pending) {
-        for (MenuPending& pending : menu_pending_) {
-            if (pending.abort) {
-                pending.abort->store(true);
-            }
-        }
-        menu_pending_.clear();
-        set_menu_feedback("unknown", std::string());
-    }
+// 每次离开一条连接只在此处作废身份、点击和待确认操作。保留树用于断线置灰，换源另行清空。
+void Master::reset_menu_session() {
     abort_menu_posts();
-    // 连接已经断开：旧连接上还没发出的点击全部作废，重连后绝不重放。
-    drop_pending_menu_clicks(L"菜单连接已断开");
-    if (previous != menu_state_ || had_pending) {
+    drop_pending_menu_clicks(L"菜单连接已失效");
+    bool const had_pending = !menu_pending_.empty();
+    menu_pending_.clear();
+    menu_epoch_.clear();
+    menu_stream_id_.clear();
+    menu_revision_ = 0;
+    if (menu_state_ == MenuConnectionState::Connected || had_pending) {
         touch_menu_view();
     }
+    menu_state_ = MenuConnectionState::Disconnected;
+    if (had_pending) {
+        set_menu_feedback("unknown", std::string());
+    }
+}
+
+void Master::handle_menu_disconnected(std::string const& detail) {
+    bool const had_pending = !menu_pending_.empty();
+    reset_menu_session();
     log_format(L"menu: 连接断开（%s）%s", wide_from_utf8(detail).c_str(),
                had_pending ? L"；待处理指令结果未知" : L"");
 }
 
 void Master::request_menu_resync() {
+    reset_menu_session();
     if (menu_control_) {
         menu_control_->request_resync();
     }
 }
 
 void Master::pump_menu_pending(long long now) {
-    bool timed_out = false;
-    for (auto it = menu_pending_.begin(); it != menu_pending_.end();) {
-        if (now >= it->deadline_ms) {
-            if (it->abort) {
-                it->abort->store(true);
-            }
-            it = menu_pending_.erase(it);
-            timed_out = true;
-        } else {
-            ++it;
+    for (MenuPending const& pending : menu_pending_) {
+        if (now >= pending.deadline_ms) {
+            log_line(L"menu: 指令在规定时间内没有回执，结果未知，重新同步");
+            request_menu_resync();
+            return;
         }
-    }
-    if (timed_out) {
-        touch_menu_view();
-        set_menu_feedback("unknown", std::string());
-        log_line(L"menu: 指令在规定时间内没有回执，结果未知，重新同步");
-        request_menu_resync();
     }
 }
 
@@ -1429,34 +1397,10 @@ void Master::drain_menu_events() {
             continue;
         }
         switch (incoming->kind) {
-            case MenuIncoming::Kind::Connecting: {
-                // 新一次连接尝试：旧连接的待处理指令与连接身份全部作废，菜单保留但置灰。
-                bool const had_pending = !menu_pending_.empty();
-                if (had_pending) {
-                    for (MenuPending& pending : menu_pending_) {
-                        if (pending.abort) {
-                            pending.abort->store(true);
-                        }
-                    }
-                    menu_pending_.clear();
-                    set_menu_feedback("unknown", std::string());
-                }
-                abort_menu_posts();
-                drop_pending_menu_clicks(L"菜单连接已重建");
-                bool const changed = menu_conn_has_snapshot_ ||
-                                     menu_state_ != MenuConnectionState::Connecting ||
-                                     had_pending;
-                menu_conn_has_snapshot_ = false;
-                menu_epoch_.clear();
-                menu_stream_id_.clear();
-                menu_has_revision_ = false;
-                menu_revision_ = 0;
+            case MenuIncoming::Kind::Connecting:
+                reset_menu_session();
                 menu_state_ = MenuConnectionState::Connecting;
-                if (changed) {
-                    touch_menu_view();
-                }
                 break;
-            }
             case MenuIncoming::Kind::Snapshot:
                 handle_menu_snapshot(incoming->event);
                 break;
@@ -1478,8 +1422,7 @@ void Master::drain_menu_post_outcomes() {
         if (outcome->generation != menu_generation_) {
             continue;
         }
-        if (menu_state_ != MenuConnectionState::Connected || !menu_conn_has_snapshot_ ||
-            outcome->stream_id != menu_stream_id_) {
+        if (menu_state_ != MenuConnectionState::Connected || outcome->stream_id != menu_stream_id_) {
             continue;
         }
         auto found = menu_pending_.end();
@@ -1511,23 +1454,6 @@ void Master::drain_menu_post_outcomes() {
     }
 }
 
-void Master::clear_menu_state_for_source_change() {
-    for (MenuPending& pending : menu_pending_) {
-        if (pending.abort) {
-            pending.abort->store(true);
-        }
-    }
-    menu_pending_.clear();
-    menu_menus_.clear();
-    menu_epoch_.clear();
-    menu_stream_id_.clear();
-    menu_has_revision_ = false;
-    menu_revision_ = 0;
-    menu_conn_has_snapshot_ = false;
-    clear_menu_feedback();
-    drop_pending_menu_clicks(L"菜单源已切换");
-    touch_menu_view();
-}
 
 void Master::start_menu_source(std::wstring const& url) {
     if (menu_control_) {
@@ -1538,8 +1464,9 @@ void Master::start_menu_source(std::wstring const& url) {
         }
         menu_control_.reset();
     }
-    abort_menu_posts();
-    clear_menu_state_for_source_change();
+    clear_menu_feedback();
+    reset_menu_session();
+    menu_menus_.clear();
     menu_url_ = url;
     ++menu_generation_;
     touch_menu_view();
@@ -2858,7 +2785,7 @@ std::string Master::inspect_json() const {
     out += menu_connection;
     out += "\"";
     out += ",\"menuRevision\":";
-    if (menu_has_revision_) {
+    if (menu_state_ == MenuConnectionState::Connected) {
         out += std::to_string(menu_revision_);
     } else {
         out += "null";

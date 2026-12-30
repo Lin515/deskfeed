@@ -6367,8 +6367,8 @@ TEST(master_menu_rapid_clicks_are_distinct_and_pending_per_item) {
 
     std::vector<std::string> bodies = menu_server.post_bodies();
     CHECK_EQ(bodies.size(), static_cast<std::size_t>(kLeaves));
-    std::vector<int> seen(static_cast<std::size_t>(kLeaves), 0);
-    std::vector<std::string> request_ids;
+    // POST 并发到达，按叶子编号保存回执标识，不能按收包顺序推断点击顺序。
+    std::vector<std::string> request_ids(static_cast<std::size_t>(kLeaves));
     std::string const stream_id = menu_server.active_stream_id();
     for (std::string const& body : bodies) {
         ParsedMenuPost const post = parse_menu_post(body);
@@ -6376,18 +6376,19 @@ TEST(master_menu_rapid_clicks_are_distinct_and_pending_per_item) {
         CHECK(ascii_token(post.request_id));
         CHECK(std::find(request_ids.begin(), request_ids.end(), post.request_id) ==
               request_ids.end());
-        request_ids.push_back(post.request_id);
         CHECK_EQ(post.menu, std::string("rapid-root"));
         CHECK(post.item.rfind("rapid-", 0) == 0);
         int const index = std::atoi(post.item.substr(6).c_str());
         CHECK(index >= 0 && index < kLeaves);
         CHECK_EQ(post.command, std::string("rush-") + std::to_string(index));
         if (index >= 0 && index < kLeaves) {
-            ++seen[static_cast<std::size_t>(index)];
+            std::string& id = request_ids[static_cast<std::size_t>(index)];
+            CHECK(id.empty());
+            id = post.request_id;
         }
     }
     for (int index = 0; index < kLeaves; ++index) {
-        CHECK_EQ(seen[static_cast<std::size_t>(index)], 1);
+        CHECK(!request_ids[static_cast<std::size_t>(index)].empty());
     }
 
     // 全部仍在 pending：全树叶子置灰，勾选一个都没被乐观翻过去。
@@ -6508,8 +6509,10 @@ TEST(master_menu_failed_post_is_not_retried_and_resyncs) {
         CHECK(post.stream_id != first_stream);
         CHECK(post.request_id != first_request);
         CHECK_EQ(post.command, std::string("retry-cmd"));
-        CHECK(menu_server.publish_result(post.request_id, "committed", 1));
+        CHECK(menu_server.publish_result(post.request_id, "unchanged", 0));
     }
+    check_log_marker(log_path, L"指令完成（unchanged，revision 0）", 5000);
+    CHECK_EQ(menu_server.get_count(), 2);
     CHECK(wait_for_frame(
         consumer,
         [](Frame const& f) {
@@ -6517,6 +6520,14 @@ TEST(master_menu_failed_post_is_not_retried_and_resyncs) {
             return node != nullptr && node->enabled;
         },
         5000, frame));
+
+    // 204 在 HTTP 层是成功的传输，但不是菜单协议的受理信号，必须重新同步。
+    menu_server.plan_post_response(204, 0);
+    CHECK(send_menu_click(window, "retry-root", "retry-leaf", "retry-cmd", reply, error));
+    CHECK(reply == ControlReply::Accepted);
+    CHECK(menu_server.wait_for_post(3, 5000));
+    CHECK(menu_server.wait_for_get(3, 6000));
+    CHECK_EQ(menu_server.post_count(), 3);
     CHECK_EQ(data_server.request_count(), 1);
 
     stop_isolated_master(exe, scope, master, error);

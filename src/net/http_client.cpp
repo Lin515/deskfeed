@@ -560,7 +560,7 @@ char const* http_failure_name(HttpFailure failure) {
 namespace {
 
 // 三种请求共用的描述。差别在方法、请求体与响应策略：普通取数要完整正文并接受有界重定向；
-// 指令回传只要 2xx、不跟重定向并把正文读掉；SSE 只接受 200 的 text/event-stream、不跟重定向，
+// POST 在网络层检查 2xx、不跟重定向并把正文读掉；SSE 只接受 200 的 text/event-stream、不跟重定向，
 // 正文交给增量解析器逐事件回调。
 enum class ResponseMode { FullBody, Drain, Sse };
 
@@ -860,8 +860,7 @@ HttpResult run_request(std::wstring const& url, RequestSpec const& spec, HttpLim
         }
 
         result.status = static_cast<long>(status);
-        // 取数与 SSE 只认 200（204 / 304 都不是快照/流）；指令回传认 2xx（201 / 202 / 204 都
-        // 表示收下了，而且它根本不看正文）。
+        // POST 保留具体状态码，由主进程按 202 判定受理。快照与 SSE 只接受 200。
         bool const acceptable = spec.mode == ResponseMode::Drain
                                     ? (status >= 200 && status < 300)
                                     : status == 200;
@@ -1099,7 +1098,7 @@ HttpResult http_post(std::wstring const& url, std::string const& body, HttpLimit
     spec.body = body;
     spec.content_type = L"application/json";
     spec.follow_redirects = false;  // 指令只能回到保存的那份地址
-    spec.mode = ResponseMode::Drain;  // 2xx 就是“收下了”，正文读掉丢弃
+    spec.mode = ResponseMode::Drain;  // 不从 HTTP 响应正文读取执行结果
     return run_request(url, spec, limits, abort);
 }
 

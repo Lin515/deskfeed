@@ -13,9 +13,11 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -2600,19 +2602,6 @@ public:
         std::lock_guard<std::mutex> guard(record_mutex_);
         return request_count_;
     }
-    std::vector<std::string> post_bodies() const {
-        std::lock_guard<std::mutex> guard(record_mutex_);
-        return post_bodies_;
-    }
-    void set_first_post_delay_ms(unsigned ms) {
-        std::lock_guard<std::mutex> guard(record_mutex_);
-        first_post_delay_ms_ = ms;
-    }
-    void set_first_post_fail(bool fail) {
-        std::lock_guard<std::mutex> guard(record_mutex_);
-        first_post_fail_ = fail;
-    }
-
     void stop() {
         stop_.store(true);
         if (thread_.joinable()) {
@@ -2637,9 +2626,6 @@ private:
     std::string last_content_type_;
     std::string last_accept_;
     int request_count_ = 0;
-    std::vector<std::string> post_bodies_;
-    unsigned first_post_delay_ms_ = 0;
-    bool first_post_fail_ = false;
 
     static std::string ok_body() {
         return "{\"version\":1,\"items\":[{\"id\":\"cpu\",\"label\":\"CPU\",\"value\":\"54\\u2103\"}]}";
@@ -2758,7 +2744,6 @@ private:
                 body.append(buffer, static_cast<std::size_t>(got));
             }
         }
-        bool first_post = false;
         {
             std::lock_guard<std::mutex> guard(record_mutex_);
             last_method_ = wide_from_utf8(method);
@@ -2767,31 +2752,6 @@ private:
             last_content_type_ = content_type;
             last_accept_ = accept;
             ++request_count_;
-            if (method == "POST") {
-                first_post = post_bodies_.empty();
-                post_bodies_.push_back(body);
-            }
-        }
-        if (method == "POST" && first_post) {
-            unsigned delay_ms = 0;
-            bool fail = false;
-            {
-                std::lock_guard<std::mutex> guard(record_mutex_);
-                delay_ms = first_post_delay_ms_;
-                fail = first_post_fail_;
-            }
-            for (unsigned slept = 0; slept < delay_ms && !stop_.load();) {
-                unsigned const step = (std::min)(20u, delay_ms - slept);
-                ::Sleep(step);
-                slept += step;
-            }
-            if (fail) {
-                std::string const head =
-                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n"
-                    "Connection: close\r\n\r\n";
-                send_all(client, head);
-                return;
-            }
         }
 
         if (method == "POST" && path == "/cmd-accept") {
@@ -3119,6 +3079,526 @@ private:
     std::thread thread_{};
     std::atomic<bool> stop_{false};
     bool winsock_ready_ = false;
+};
+
+// 菜单源回环 mock：同一端口上并发服务长连接 SSE 与指令 POST。
+// SSE 订阅会一直占着连接，LoopbackServer 那种“一条连接处理到底”的串行模型会把后续 POST 全堵住，
+// 所以这里每条连接一个线程：SSE 线程只发测试线程排进来的事件，POST 线程按计划返回状态码（默认 202）。
+class MenuSourceServer {
+public:
+    struct Record {
+        std::string method;
+        std::string path;
+        std::string content_type;
+        std::string accept;
+        std::string body;
+    };
+
+    ~MenuSourceServer() { stop(); }
+    MenuSourceServer() = default;
+    MenuSourceServer(MenuSourceServer const&) = delete;
+    MenuSourceServer& operator=(MenuSourceServer const&) = delete;
+
+    bool start(std::string& error) {
+        WSADATA data{};
+        if (::WSAStartup(MAKEWORD(2, 2), &data) != 0) {
+            error = "WSAStartup 失败";
+            return false;
+        }
+        winsock_ready_ = true;
+        listener_ = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listener_ == INVALID_SOCKET) {
+            error = "socket 失败";
+            return false;
+        }
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+        address.sin_port = 0;
+        if (::bind(listener_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR) {
+            error = "bind 失败";
+            return false;
+        }
+        int length = static_cast<int>(sizeof(address));
+        if (::getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &length) == SOCKET_ERROR) {
+            error = "getsockname 失败";
+            return false;
+        }
+        port_ = ::ntohs(address.sin_port);
+        if (::listen(listener_, 16) == SOCKET_ERROR) {
+            error = "listen 失败";
+            return false;
+        }
+        thread_ = std::thread([this] { accept_loop(); });
+        return true;
+    }
+
+    std::wstring url(std::wstring const& path) const {
+        return L"http://127.0.0.1:" + std::to_wstring(port_) + path;
+    }
+
+    // 下一条（或后续新建立的）SSE 连接首包使用的菜单树；epoch 也一并指定。
+    void set_menus(std::string const& menus_json, std::string const& epoch = "epoch-1") {
+        std::lock_guard<std::mutex> guard(mutex_);
+        menus_json_ = menus_json;
+        epoch_ = epoch;
+    }
+
+    // 指定下一次 POST 的响应（状态码与延迟）；未指定的 POST 一律立即 202。
+    void plan_post_response(int status, unsigned delay_ms) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        post_plan_.push_back(PostPlan{status, delay_ms});
+    }
+
+    bool wait_for_get(int count, unsigned timeout_ms) {
+        return wait_for([this, count] { return get_count_ >= count; }, timeout_ms);
+    }
+    bool wait_for_post(std::size_t count, unsigned timeout_ms) {
+        return wait_for([this, count] { return post_count_ >= static_cast<int>(count); }, timeout_ms);
+    }
+    bool wait_for_disconnect(unsigned timeout_ms) {
+        return wait_for([this] { return active_connection_ == 0; }, timeout_ms);
+    }
+
+    int get_count() const {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return get_count_;
+    }
+    int post_count() const {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return post_count_;
+    }
+    std::string active_stream_id() const {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return active_stream_id_;
+    }
+    bool has_active_connection() const {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return active_connection_ != 0;
+    }
+    std::vector<std::string> post_bodies() const {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return post_bodies_;
+    }
+    std::vector<Record> records() const {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return records_;
+    }
+
+    // 强制断开当前 SSE 连接（主进程应保留菜单树但整体置灰，并按退避重连）。
+    void drop_sse_connection() {
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            active_connection_ = 0;
+            active_stream_id_.clear();
+        }
+        cv_.notify_all();
+    }
+
+    // 事件只发给当前连接；没有活动连接（或连接刚被丢弃）时返回 false。
+    bool publish_snapshot(std::string const& menus_json, long long revision) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (active_connection_ == 0) {
+            return false;
+        }
+        events_.push_back(menu_snapshot_body(menus_json, epoch_, active_stream_id_, revision));
+        cv_.notify_all();
+        return true;
+    }
+    bool publish_result(std::string const& request_id, std::string const& status, long long revision,
+                        std::string const& message = std::string()) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (active_connection_ == 0) {
+            return false;
+        }
+        std::string body = "{\"version\":1,\"type\":\"command.result\",\"requestId\":\"" +
+                           json_escape(request_id) + "\",\"status\":\"" + json_escape(status) +
+                           "\",\"revision\":" + std::to_string(revision);
+        if (!message.empty()) {
+            body += ",\"message\":\"" + json_escape(message) + "\"";
+        }
+        body += "}";
+        events_.push_back(std::move(body));
+        cv_.notify_all();
+        return true;
+    }
+    bool publish_raw(std::string const& data_json) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (active_connection_ == 0) {
+            return false;
+        }
+        events_.push_back(data_json);
+        cv_.notify_all();
+        return true;
+    }
+
+    void stop() {
+        if (stop_.exchange(true)) {
+            return;
+        }
+        cv_.notify_all();
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+        if (listener_ != INVALID_SOCKET) {
+            ::closesocket(listener_);
+            listener_ = INVALID_SOCKET;
+        }
+        for (std::thread& handler : handlers_) {
+            if (handler.joinable()) {
+                handler.join();
+            }
+        }
+        handlers_.clear();
+        if (winsock_ready_) {
+            ::WSACleanup();
+            winsock_ready_ = false;
+        }
+    }
+
+private:
+    struct PostPlan {
+        int status = 202;
+        unsigned delay_ms = 0;
+    };
+
+    static std::string json_escape(std::string const& text) {
+        std::string out;
+        out.reserve(text.size() + 8);
+        for (unsigned char const ch : text) {
+            switch (ch) {
+                case '"': out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\b': out += "\\b"; break;
+                case '\f': out += "\\f"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default:
+                    if (ch < 0x20) {
+                        char buffer[8]{};
+                        std::snprintf(buffer, sizeof(buffer), "\\u%04x", ch);
+                        out += buffer;
+                    } else {
+                        out.push_back(static_cast<char>(ch));
+                    }
+            }
+        }
+        return out;
+    }
+
+    template <typename Predicate>
+    bool wait_for(Predicate predicate, unsigned timeout_ms) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), predicate);
+    }
+
+    static bool send_all(SOCKET client, std::string const& bytes) {
+        std::size_t offset = 0;
+        while (offset < bytes.size()) {
+            int const sent = ::send(client, bytes.data() + offset,
+                                    static_cast<int>(bytes.size() - offset), 0);
+            if (sent <= 0) {
+                return false;
+            }
+            offset += static_cast<std::size_t>(sent);
+        }
+        return true;
+    }
+
+    void accept_loop() {
+        while (!stop_.load()) {
+            fd_set set;
+            FD_ZERO(&set);
+            FD_SET(listener_, &set);
+            timeval timeout{};
+            timeout.tv_sec = 0;
+            timeout.tv_usec = 20 * 1000;
+            int const ready = ::select(0, &set, nullptr, nullptr, &timeout);
+            if (ready <= 0) {
+                continue;
+            }
+            SOCKET const client = ::accept(listener_, nullptr, nullptr);
+            if (client == INVALID_SOCKET) {
+                continue;
+            }
+            if (stop_.load()) {
+                ::closesocket(client);
+                break;
+            }
+            handlers_.emplace_back([this, client] { handle_connection(client); });
+        }
+    }
+
+    bool read_request(SOCKET client, Record& rec) {
+        std::string request;
+        char buffer[4096];
+        while (request.find("\r\n\r\n") == std::string::npos && request.size() < 65536) {
+            if (stop_.load()) {
+                return false;
+            }
+            fd_set set;
+            FD_ZERO(&set);
+            FD_SET(client, &set);
+            timeval timeout{};
+            timeout.tv_sec = 0;
+            timeout.tv_usec = 50 * 1000;
+            int const ready = ::select(0, &set, nullptr, nullptr, &timeout);
+            if (ready < 0) {
+                return false;
+            }
+            if (ready == 0) {
+                continue;
+            }
+            int const got = ::recv(client, buffer, static_cast<int>(sizeof(buffer)), 0);
+            if (got <= 0) {
+                return false;
+            }
+            request.append(buffer, static_cast<std::size_t>(got));
+        }
+        std::size_t const head_end = request.find("\r\n\r\n");
+        if (head_end == std::string::npos) {
+            return false;
+        }
+        std::string const head = request.substr(0, head_end);
+        std::size_t const first_space = head.find(' ');
+        if (first_space == std::string::npos) {
+            return false;
+        }
+        std::size_t const second_space = head.find(' ', first_space + 1);
+        if (second_space == std::string::npos) {
+            return false;
+        }
+        rec.method = head.substr(0, first_space);
+        rec.path = head.substr(first_space + 1, second_space - first_space - 1);
+        std::size_t wanted = 0;
+        std::size_t line_start = head.find("\r\n");
+        while (line_start != std::string::npos) {
+            line_start += 2;
+            std::size_t const line_end = head.find("\r\n", line_start);
+            std::string const line = head.substr(
+                line_start, line_end == std::string::npos ? std::string::npos : line_end - line_start);
+            std::size_t const colon = line.find(':');
+            if (colon != std::string::npos) {
+                std::string name = line.substr(0, colon);
+                for (char& ch : name) {
+                    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                }
+                std::string value = line.substr(colon + 1);
+                while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
+                    value.erase(value.begin());
+                }
+                while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
+                    value.pop_back();
+                }
+                if (name == "content-type") {
+                    rec.content_type = value;
+                } else if (name == "accept") {
+                    rec.accept = value;
+                } else if (name == "content-length") {
+                    wanted = static_cast<std::size_t>(std::strtoul(value.c_str(), nullptr, 10));
+                }
+            }
+            if (line_end == std::string::npos) {
+                break;
+            }
+            line_start = line_end;
+        }
+        rec.body = request.substr(head_end + 4);
+        while (rec.body.size() < wanted) {
+            if (stop_.load()) {
+                return false;
+            }
+            fd_set set;
+            FD_ZERO(&set);
+            FD_SET(client, &set);
+            timeval timeout{};
+            timeout.tv_sec = 0;
+            timeout.tv_usec = 50 * 1000;
+            int const ready = ::select(0, &set, nullptr, nullptr, &timeout);
+            if (ready < 0) {
+                return false;
+            }
+            if (ready == 0) {
+                continue;
+            }
+            int const got = ::recv(client, buffer, static_cast<int>(sizeof(buffer)), 0);
+            if (got <= 0) {
+                return false;
+            }
+            rec.body.append(buffer, static_cast<std::size_t>(got));
+        }
+        return true;
+    }
+
+    static void send_post_response(SOCKET client, int status) {
+        char const* reason = "Status";
+        if (status == 200) reason = "OK";
+        if (status == 202) reason = "Accepted";
+        if (status == 204) reason = "No Content";
+        if (status == 500) reason = "Internal Server Error";
+        std::string const head = "HTTP/1.1 " + std::to_string(status) + " " + reason +
+                                 "\r\nContent-Type: application/json\r\nContent-Length: 0\r\n"
+                                 "Connection: close\r\n\r\n";
+        send_all(client, head);
+    }
+
+    void interruptible_sleep(unsigned ms) {
+        for (unsigned slept = 0; slept < ms && !stop_.load();) {
+            unsigned const step = (std::min)(10u, ms - slept);
+            ::Sleep(step);
+            slept += step;
+        }
+    }
+
+    void handle_connection(SOCKET client) {
+        struct SocketGuard {
+            SOCKET value = INVALID_SOCKET;
+            ~SocketGuard() {
+                if (value != INVALID_SOCKET) {
+                    ::closesocket(value);
+                }
+            }
+        } guard{client};
+        int active_id = 0;
+        try {
+            Record rec;
+            if (!read_request(client, rec)) {
+                return;
+            }
+            if (rec.method == "POST") {
+                PostPlan plan;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    records_.push_back(rec);
+                    post_bodies_.push_back(rec.body);
+                    ++post_count_;
+                    if (!post_plan_.empty()) {
+                        plan = post_plan_.front();
+                        post_plan_.pop_front();
+                    }
+                }
+                cv_.notify_all();
+                if (plan.delay_ms > 0) {
+                    interruptible_sleep(plan.delay_ms);
+                }
+                if (!stop_.load()) {
+                    send_post_response(client, plan.status);
+                }
+                return;
+            }
+            if (rec.method != "GET") {
+                send_all(client, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n"
+                                 "Connection: close\r\n\r\n");
+                return;
+            }
+            int id = 0;
+            std::string stream_id;
+            std::string snapshot;
+            std::size_t next_event = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                id = static_cast<int>(++next_connection_id_);
+                active_id = id;
+                stream_id = "stream-" + std::to_string(id);
+                active_connection_ = id;
+                active_stream_id_ = stream_id;
+                snapshot = menu_snapshot_body(menus_json_, epoch_, stream_id, 0);
+                next_event = events_.size();
+                records_.push_back(rec);
+            }
+            std::string const head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=UTF-8\r\n"
+                "Cache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            bool const sent = send_all(client, head) && send_all(client, "data: " + snapshot + "\n\n");
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (sent) {
+                    ++get_count_;
+                } else if (active_connection_ == id) {
+                    active_connection_ = 0;
+                    active_stream_id_.clear();
+                }
+            }
+            cv_.notify_all();
+            if (!sent) {
+                return;
+            }
+            for (;;) {
+                std::string body;
+                {
+                    std::unique_lock<std::mutex> lock(mutex_);
+                    cv_.wait_for(lock, std::chrono::milliseconds(20), [this, id, next_event] {
+                        return stop_.load() || active_connection_ != id ||
+                               events_.size() > next_event;
+                    });
+                    if (stop_.load() || active_connection_ != id) {
+                        break;
+                    }
+                    if (events_.size() > next_event) {
+                        body = events_[next_event++];
+                    } else {
+                        // 没有事件时顺便探一下对端是否已经关闭连接（主进程取消/换源/退出）。
+                        fd_set read_set;
+                        FD_ZERO(&read_set);
+                        FD_SET(client, &read_set);
+                        timeval zero{};
+                        int const readable = ::select(0, &read_set, nullptr, nullptr, &zero);
+                        if (readable > 0) {
+                            char drain[64];
+                            int const got = ::recv(client, drain, static_cast<int>(sizeof(drain)), 0);
+                            if (got <= 0) {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if (!send_all(client, "data: " + body + "\n\n")) {
+                    break;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (active_connection_ == id) {
+                    active_connection_ = 0;
+                    active_stream_id_.clear();
+                }
+            }
+            cv_.notify_all();
+        } catch (...) {
+            if (active_id != 0) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (active_connection_ == active_id) {
+                    active_connection_ = 0;
+                    active_stream_id_.clear();
+                }
+            }
+            cv_.notify_all();
+        }
+    }
+
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    std::atomic<bool> stop_{false};
+    SOCKET listener_ = INVALID_SOCKET;
+    unsigned short port_ = 0;
+    bool winsock_ready_ = false;
+    std::thread thread_{};
+    std::vector<std::thread> handlers_;
+
+    std::string menus_json_ = "[]";
+    std::string epoch_ = "epoch-1";
+    std::deque<PostPlan> post_plan_;
+
+    std::vector<Record> records_;
+    int get_count_ = 0;
+    int post_count_ = 0;
+    std::vector<std::string> post_bodies_;
+    std::size_t next_connection_id_ = 0;
+    std::size_t active_connection_ = 0;
+    std::string active_stream_id_;
+    std::vector<std::string> events_;
 };
 
 TEST(http_get_accepts_only_200_and_keeps_the_body) {
@@ -4177,33 +4657,140 @@ void cleanup_isolated_instance(std::wstring const& scope, std::wstring const& st
     }
 }
 
-std::string menu_click_body(int index) {
-    return "{\"version\":1,\"menu\":\"menu-root\",\"item\":\"node-" + std::to_string(index) +
-           "\",\"command\":\"click-" + std::to_string(index) + "\"}";
+struct ParsedMenuPost {
+    std::string stream_id;
+    std::string request_id;
+    std::string menu;
+    std::string item;
+    std::string command;
+};
+
+bool ascii_token(std::string const& text) {
+    if (text.empty() || text.size() > kMaxTokenBytes) {
+        return false;
+    }
+    for (unsigned char const ch : text) {
+        bool const ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                        (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
 }
 
-bool send_menu_click(HWND window, int index, std::string& error) {
+std::string require_json_string(JsonValue const& object, char const* name) {
+    JsonValue const* field = object.member(name);
+    if (field == nullptr || !field->is_string()) {
+        testing::report_failure(std::string("菜单 POST 缺字段或类型不对：") + name);
+    }
+    return field->text;
+}
+
+ParsedMenuPost parse_menu_post(std::string const& body) {
+    JsonValue parsed;
+    std::string error;
+    if (!json_parse(body, parsed, error)) {
+        testing::report_failure("菜单 POST 不是合法 JSON：" + error);
+    }
+    if (!parsed.is_object()) {
+        testing::report_failure("菜单 POST 根值不是对象");
+    }
+    JsonValue const* version = parsed.member("version");
+    if (version == nullptr || !version->is_number() || version->number_token != "1") {
+        testing::report_failure("菜单 POST version 不是 1");
+    }
+    ParsedMenuPost post;
+    post.stream_id = require_json_string(parsed, "streamId");
+    post.request_id = require_json_string(parsed, "requestId");
+    post.menu = require_json_string(parsed, "menu");
+    post.item = require_json_string(parsed, "item");
+    post.command = require_json_string(parsed, "command");
+    return post;
+}
+
+// 严格按当前树里的 command 文本提交点击（与生产回调的行为一致）。
+bool send_menu_click(HWND window, std::string const& menu_id, std::string const& item_id,
+                     std::string const& command, ControlReply& reply, std::string& error) {
     ControlRequest request;
     request.op = ControlOp::MenuCommand;
     request.sender_pid = ::GetCurrentProcessId();
-    request.args = {L"menu-root", L"node-" + std::to_wstring(index),
-                    L"click-" + std::to_wstring(index)};
-    ControlReply reply = ControlReply::BadRequest;
-    if (!control_send_window(window, request, 3000, reply, error)) {
-        return false;
-    }
-    return reply == ControlReply::Accepted;
+    request.args = {wide_from_utf8(menu_id), wide_from_utf8(item_id), wide_from_utf8(command)};
+    reply = ControlReply::BadRequest;
+    return control_send_window(window, request, 3000, reply, error);
 }
 
-bool wait_for_post_bodies(LoopbackServer& server, std::size_t count, unsigned timeout_ms) {
+Menu const* find_frame_menu(Frame const& frame, std::string const& menu_id) {
+    for (Menu const& menu : frame.menus) {
+        if (menu.id == menu_id) {
+            return &menu;
+        }
+    }
+    return nullptr;
+}
+
+MenuNode const* find_frame_node(std::vector<MenuNode> const& nodes, std::string const& node_id) {
+    for (MenuNode const& node : nodes) {
+        if (node.id == node_id) {
+            return &node;
+        }
+        if (MenuNode const* found = find_frame_node(node.children, node_id)) {
+            return found;
+        }
+    }
+    return nullptr;
+}
+
+MenuNode const* find_frame_node(Frame const& frame, std::string const& menu_id,
+                                std::string const& node_id) {
+    Menu const* menu = find_frame_menu(frame, menu_id);
+    return menu == nullptr ? nullptr : find_frame_node(menu->children, node_id);
+}
+
+template <typename Predicate>
+bool wait_for_frame(DisplayFrameConsumer const& consumer, Predicate predicate,
+                    unsigned timeout_ms, Frame& out) {
+    long long const deadline = tick_ms() + timeout_ms;
+    for (;;) {
+        Frame frame;
+        if (consumer.read(frame) && predicate(frame)) {
+            out = std::move(frame);
+            return true;
+        }
+        if (tick_ms() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+}
+
+bool attach_frame_consumer(DisplayFrameConsumer& consumer, std::wstring const& scope,
+                           unsigned timeout_ms, std::string& error) {
     long long const deadline = tick_ms() + timeout_ms;
     while (tick_ms() < deadline) {
-        if (server.post_bodies().size() >= count) {
+        if (consumer.attach(scope, error)) {
             return true;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    return server.post_bodies().size() >= count;
+    return false;
+}
+
+bool start_menu_master(ChildProcess& master, std::wstring const& exe, std::wstring const& scope,
+                       std::wstring const& state_dir, std::wstring const& data_url,
+                       std::wstring const& menu_url, std::string& error) {
+    return master.start(exe, {L"--scope", scope, L"--state-dir", state_dir, L"--headless",
+                              L"--frame-mailbox", L"--url", data_url, L"--menu-url", menu_url,
+                              L"--poll-ms", L"30000", L"--retry-ms", L"30000",
+                              L"--timeout-ms", L"5000"}, error);
+}
+
+void stop_isolated_master(std::wstring const& exe, std::wstring const& scope, ChildProcess& master,
+                          std::string& error) {
+    ChildProcess quit;
+    CHECK(quit.start(exe, {L"--scope", scope, L"--quit"}, error));
+    CHECK(quit.wait(15000));
+    CHECK(master.wait(15000));
 }
 
 }  // namespace
@@ -5442,168 +6029,725 @@ TEST(master_does_not_send_a_quit_it_cannot_confirm) {
     cleanup_isolated_instance(scope, state_dir.path());
 }
 
-TEST(master_preserves_distinct_rapid_menu_clicks) {
-    // 指令回传一次只发一条，但连续点击是各自独立的用户意图：第一条失败不重试，其余点击
-    // 仍按点击顺序逐条送达；旧实现只保留最后一条，会在这里丢掉中间的点击。
-    LoopbackServer server;
+TEST(master_menu_sse_click_receipt_and_no_snapshot_fetch) {
+    // 真实隔离实例 + 回环菜单源：菜单树只走 SSE，指令只 POST 到菜单地址，回执只来自原连接；
+    // 点击不触发任何读数补取，过期/重复事件被丢弃，调用方带来的旧 command 与当前树不一致必须拒绝。
+    LoopbackServer data_server;
+    MenuSourceServer menu_server;
     std::string error;
-    CHECK(server.start(error));
-    server.set_first_post_delay_ms(600);
-    server.set_first_post_fail(true);
+    CHECK(data_server.start(error));
+    CHECK(menu_server.start(error));
 
-    std::wstring const scope = L"cmdrapid-" + std::to_wstring(::GetCurrentProcessId()) + L"-" +
+    std::string const command0 = R"(click-0 "quoted" & 中文)";
+    std::string const menus_v1 = R"json([{"id":"menu-root","label":"示例菜单","children":[{"id":"node-0","label":"选项零","command":"click-0 \"quoted\" & 中文"},{"id":"node-1","label":"选项一","command":"click-1","keepOpen":true},{"id":"node-2","label":"选项二","command":"click-2"}]}])json";
+    std::string const menus_v2 = R"json([{"id":"menu-root","label":"示例菜单","children":[{"id":"node-0","label":"选项零","command":"click-0 \"quoted\" & 中文","checked":true},{"id":"node-1","label":"选项一","command":"click-1","keepOpen":true},{"id":"node-2","label":"选项二","command":"click-2"}]}])json";
+    std::string const menus_stale = R"json([{"id":"menu-root","label":"示例菜单","children":[{"id":"node-0","label":"选项零","command":"click-0 \"quoted\" & 中文","checked":false},{"id":"node-1","label":"选项一","command":"click-1","keepOpen":true},{"id":"node-2","label":"选项二","command":"click-2"}]}])json";
+    std::string const command_v2 = "click-0-v2";
+    std::string const menus_v3 = R"json([{"id":"menu-root","label":"示例菜单","children":[{"id":"node-0","label":"选项零（新）","command":"click-0-v2","checked":true},{"id":"node-1","label":"选项一","command":"click-1","keepOpen":true},{"id":"node-2","label":"选项二","command":"click-2"}]}])json";
+    menu_server.set_menus(menus_v1);
+    std::wstring const menu_path = L"/menu?token=a%20b";
+
+    std::wstring const scope = L"menusrc-" + std::to_wstring(::GetCurrentProcessId()) + L"-" +
                                std::to_wstring(++g_temp_file_counter);
     TempDirectory state_dir;
     CHECK(state_dir.create(error));
     std::wstring const exe = master_executable_path();
     ChildProcess master;
-    CHECK(master.start(exe,
-                       {L"--scope", scope, L"--state-dir", state_dir.path(), L"--headless",
-                        L"--url", server.url(L"/ok"), L"--poll-ms", L"30000", L"--retry-ms",
-                        L"10000", L"--timeout-ms", L"3000"},
-                       error));
+    CHECK(start_menu_master(master, exe, scope, state_dir.path(), data_server.url(L"/ok"),
+                            menu_server.url(menu_path), error));
     CHECK(wait_for_control_window(scope, 10000));
+
+    DisplayFrameConsumer consumer;
+    CHECK(attach_frame_consumer(consumer, scope, 5000, error));
+    Frame frame;
+    CHECK(wait_for_frame(
+        consumer,
+        [](Frame const& f) {
+            MenuNode const* node = find_frame_node(f, "menu-root", "node-0");
+            return node != nullptr && node->enabled && f.kind == ViewKind::Content && !f.items.empty();
+        },
+        8000, frame));
+
+    CHECK(menu_server.wait_for_get(1, 3000));
+    {
+        std::vector<MenuSourceServer::Record> const records = menu_server.records();
+        bool saw_get = false;
+        for (MenuSourceServer::Record const& record : records) {
+            if (record.method == "GET") {
+                saw_get = true;
+                CHECK_EQ(record.path, std::string("/menu?token=a%20b"));
+                CHECK(record.accept.find("text/event-stream") != std::string::npos);
+            }
+        }
+        CHECK(saw_get);
+    }
+    CHECK_EQ(data_server.request_count(), 1);
+    CHECK_EQ(menu_server.post_count(), 0);
+
     std::wstring const class_name = scoped_name(kControlWindowClassBase, scope);
     HWND const window = control_find_window(class_name);
     CHECK(window != nullptr);
-    if (window != nullptr) {
-        constexpr int kClicks = 5;
-        CHECK(send_menu_click(window, 0, error));
-        CHECK(wait_for_post_bodies(server, 1, 5000));
-        for (int index = 1; index < kClicks; ++index) {
-            CHECK(send_menu_click(window, index, error));
+    ControlReply reply = ControlReply::BadRequest;
+    CHECK(send_menu_click(window, "menu-root", "node-0", command0, reply, error));
+    CHECK(reply == ControlReply::Accepted);
+    CHECK(menu_server.wait_for_post(1, 5000));
+
+    std::string first_request_id;
+    {
+        std::vector<std::string> const bodies = menu_server.post_bodies();
+        CHECK_EQ(bodies.size(), static_cast<std::size_t>(1));
+        ParsedMenuPost const post = parse_menu_post(bodies[0]);
+        CHECK(ascii_token(post.request_id));
+        CHECK_EQ(post.stream_id, menu_server.active_stream_id());
+        CHECK_EQ(post.menu, std::string("menu-root"));
+        CHECK_EQ(post.item, std::string("node-0"));
+        CHECK_EQ(post.command, command0);
+        first_request_id = post.request_id;
+        std::vector<MenuSourceServer::Record> const records = menu_server.records();
+        bool saw_post = false;
+        for (MenuSourceServer::Record const& record : records) {
+            if (record.method == "POST") {
+                saw_post = true;
+                CHECK_EQ(record.path, std::string("/menu?token=a%20b"));
+                CHECK(record.content_type.find("application/json") != std::string::npos);
+            }
         }
-        CHECK(wait_for_post_bodies(server, kClicks, 8000));
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
-        std::vector<std::string> const bodies = server.post_bodies();
-        CHECK_EQ(bodies.size(), static_cast<std::size_t>(kClicks));
-        for (int index = 0;
-             index < kClicks && index < static_cast<int>(bodies.size()); ++index) {
-            CHECK_EQ(bodies[static_cast<std::size_t>(index)], menu_click_body(index));
-        }
-        check_log_marker(deskfeed_log_path(scope), L"指令没有送达", 5000);
+        CHECK(saw_post);
     }
-    ChildProcess quit;
-    CHECK(quit.start(exe, {L"--scope", scope, L"--quit"}, error));
-    CHECK(quit.wait(15000));
-    CHECK(master.wait(15000));
+
+    // pending 只有结果到达才解除：期间该项置灰，勾选不乐观翻转。
+    CHECK(wait_for_frame(
+        consumer,
+        [](Frame const& f) {
+            MenuNode const* node0 = find_frame_node(f, "menu-root", "node-0");
+            MenuNode const* node1 = find_frame_node(f, "menu-root", "node-1");
+            return node0 != nullptr && !node0->enabled && !node0->checked && node1 != nullptr &&
+                   node1->enabled;
+        },
+        5000, frame));
+    std::wstring const log_path = deskfeed_log_path(scope);
+    check_log_marker(log_path, L"生产端已接收指令（HTTP 202", 5000);
+
+    // 同一项 pending 期间再次点击必须拒绝，不产生第二个 POST。
+    CHECK(send_menu_click(window, "menu-root", "node-0", command0, reply, error));
+    CHECK(reply == ControlReply::Rejected);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK_EQ(menu_server.post_count(), 1);
+
+    // 菜单变化先到完整树，再到结果：勾选只来自菜单树，结果只解除 pending。
+    CHECK(menu_server.publish_snapshot(menus_v2, 1));
+    CHECK(menu_server.publish_result(first_request_id, "committed", 1));
+    CHECK(wait_for_frame(
+        consumer,
+        [](Frame const& f) {
+            MenuNode const* node0 = find_frame_node(f, "menu-root", "node-0");
+            return node0 != nullptr && node0->enabled && node0->checked;
+        },
+        5000, frame));
+    check_log_marker(log_path, L"完成（committed", 3000);
+
+    // 重复/过期 revision 的整树替换必须丢弃，不能被旧值改回去。
+    CHECK(menu_server.publish_snapshot(menus_stale, 1));
+    check_log_marker(log_path, L"丢弃重复或旧 revision", 3000);
+    Frame latest;
+    CHECK(wait_for_frame(consumer, [](Frame const& f) { return f.menus.size() == 1; }, 1000,
+                         latest));
+    CHECK(find_frame_node(latest, "menu-root", "node-0") != nullptr &&
+          find_frame_node(latest, "menu-root", "node-0")->checked);
+    // 没有对应 pending 的过期结果同理忽略。
+    CHECK(menu_server.publish_result("req_0_999", "committed", 9));
+    check_log_marker(log_path, L"忽略没有对应 pending 的执行结果", 3000);
+
+    // 生产端更新同一叶子的指令后，调用方还拿旧 command 点击必须整条拒绝。
+    CHECK(menu_server.publish_snapshot(menus_v3, 2));
+    CHECK(wait_for_frame(
+        consumer,
+        [](Frame const& f) {
+            MenuNode const* node0 = find_frame_node(f, "menu-root", "node-0");
+            return node0 != nullptr && node0->command == "click-0-v2";
+        },
+        5000, frame));
+    CHECK(send_menu_click(window, "menu-root", "node-0", command0, reply, error));
+    CHECK(reply == ControlReply::Rejected);
+    CHECK(send_menu_click(window, "menu-root", "node-0", "click-0-wrong", reply, error));
+    CHECK(reply == ControlReply::Rejected);
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    CHECK_EQ(menu_server.post_count(), 1);
+
+    // 当前树里的指令（即使已打勾）照发，且用当前连接的 streamId。
+    CHECK(send_menu_click(window, "menu-root", "node-0", command_v2, reply, error));
+    CHECK(reply == ControlReply::Accepted);
+    CHECK(menu_server.wait_for_post(2, 5000));
+    {
+        std::vector<std::string> const bodies = menu_server.post_bodies();
+        CHECK_EQ(bodies.size(), static_cast<std::size_t>(2));
+        ParsedMenuPost const post = parse_menu_post(bodies[1]);
+        CHECK_EQ(post.stream_id, menu_server.active_stream_id());
+        CHECK(post.request_id != first_request_id);
+        CHECK_EQ(post.menu, std::string("menu-root"));
+        CHECK_EQ(post.item, std::string("node-0"));
+        CHECK_EQ(post.command, command_v2);
+        CHECK(menu_server.publish_result(post.request_id, "unchanged", 2));
+    }
+    CHECK(wait_for_frame(
+        consumer,
+        [](Frame const& f) {
+            MenuNode const* node0 = find_frame_node(f, "menu-root", "node-0");
+            return node0 != nullptr && node0->enabled && node0->checked;
+        },
+        5000, frame));
+
+    // 旧实现的点击后 1.2 s 短窗口补取必须彻底消失：数据源一次额外 GET 都不该有。
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    CHECK_EQ(data_server.request_count(), 1);
+    {
+        std::string log_bytes;
+        bool exists = false;
+        CHECK(read_file_if_present(log_path, log_bytes, exists));
+        CHECK(exists);
+        CHECK(log_bytes.find("补取") == std::string::npos);
+    }
+
+    stop_isolated_master(exe, scope, master, error);
+    consumer.detach();
     cleanup_isolated_instance(scope, state_dir.path());
 }
 
-TEST(master_bounds_and_logs_rapid_menu_clicks) {
-    // 初始交接队列有界：第一条在飞时再点 10 条，只保留最新的 8 条待发（最旧两条丢弃），
-    // 并按 FIFO 顺序逐条送达；溢出必须留下显式日志。
-    LoopbackServer server;
+TEST(master_menu_is_independent_of_reading_failure_and_disabled_groups) {
+    // 菜单不再来自读数快照：数据源失败时菜单照常可用；禁用叶子和禁用分组里的叶子都不可点。
+    LoopbackServer data_server;
+    MenuSourceServer menu_server;
     std::string error;
-    CHECK(server.start(error));
-    server.set_first_post_delay_ms(1500);
+    CHECK(data_server.start(error));
+    CHECK(menu_server.start(error));
 
-    std::wstring const scope = L"cmdqueue-" + std::to_wstring(::GetCurrentProcessId()) + L"-" +
+    std::string const menus = R"json([{"id":"menu-root","label":"示例菜单","children":[{"id":"node-off","label":"禁用项","command":"off","enabled":false},{"id":"group-off","label":"禁用分组","enabled":false,"children":[{"id":"group-child","label":"分组内项","command":"nested-off"}]},{"id":"node-ok","label":"可用项","command":"ok"}]}])json";
+    menu_server.set_menus(menus);
+
+    std::wstring const scope = L"menufail-" + std::to_wstring(::GetCurrentProcessId()) + L"-" +
                                std::to_wstring(++g_temp_file_counter);
     TempDirectory state_dir;
     CHECK(state_dir.create(error));
     std::wstring const exe = master_executable_path();
     ChildProcess master;
-    CHECK(master.start(exe,
-                       {L"--scope", scope, L"--state-dir", state_dir.path(), L"--headless",
-                        L"--url", server.url(L"/ok"), L"--poll-ms", L"30000", L"--retry-ms",
-                        L"10000", L"--timeout-ms", L"3000"},
-                       error));
+    // 204 不是合法快照：读数必然失败，但菜单源是独立地址。
+    CHECK(start_menu_master(master, exe, scope, state_dir.path(), data_server.url(L"/status204"),
+                            menu_server.url(L"/menu"), error));
     CHECK(wait_for_control_window(scope, 10000));
+
+    DisplayFrameConsumer consumer;
+    CHECK(attach_frame_consumer(consumer, scope, 5000, error));
+    Frame frame;
+    CHECK(wait_for_frame(
+        consumer,
+        [](Frame const& f) {
+            MenuNode const* ok = find_frame_node(f, "menu-root", "node-ok");
+            return f.menus.size() == 1 && ok != nullptr && ok->enabled &&
+                   (f.kind == ViewKind::Error || f.alarm);
+        },
+        8000, frame));
+    CHECK(find_frame_node(frame, "menu-root", "node-off") != nullptr &&
+          !find_frame_node(frame, "menu-root", "node-off")->enabled);
+    CHECK(find_frame_node(frame, "menu-root", "group-off") != nullptr &&
+          !find_frame_node(frame, "menu-root", "group-off")->enabled);
+
     std::wstring const class_name = scoped_name(kControlWindowClassBase, scope);
     HWND const window = control_find_window(class_name);
     CHECK(window != nullptr);
-    if (window != nullptr) {
-        constexpr std::size_t kCapacity = 8;
-        constexpr int kOverflowClicks = 10;
-        CHECK(send_menu_click(window, 0, error));
-        CHECK(wait_for_post_bodies(server, 1, 5000));
-        for (int index = 1; index <= kOverflowClicks; ++index) {
-            CHECK(send_menu_click(window, index, error));
-            // 给主循环时间把控制通道收到的点击排进 submit_command 的交接队列。
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-        CHECK(wait_for_post_bodies(server, 1 + kCapacity, 8000));
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
-        std::vector<std::string> const bodies = server.post_bodies();
-        CHECK_EQ(bodies.size(), static_cast<std::size_t>(1 + kCapacity));
-        std::vector<std::string> expected;
-        expected.push_back(menu_click_body(0));
-        for (int index = 3; index <= kOverflowClicks; ++index) {
-            expected.push_back(menu_click_body(index));
-        }
-        CHECK(bodies == expected);
-        check_log_marker(deskfeed_log_path(scope), L"待发指令队列溢出", 5000);
+    std::wstring const log_path = deskfeed_log_path(scope);
+
+    ControlReply reply = ControlReply::Accepted;
+    CHECK(send_menu_click(window, "menu-root", "node-off", "off", reply, error));
+    CHECK(reply == ControlReply::Rejected);
+    CHECK(send_menu_click(window, "menu-root", "group-child", "nested-off", reply, error));
+    CHECK(reply == ControlReply::Rejected);
+    check_log_marker(log_path, L"菜单点击被拒绝", 3000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK_EQ(menu_server.post_count(), 0);
+
+    CHECK(send_menu_click(window, "menu-root", "node-ok", "ok", reply, error));
+    CHECK(reply == ControlReply::Accepted);
+    CHECK(menu_server.wait_for_post(1, 5000));
+    {
+        std::vector<std::string> const bodies = menu_server.post_bodies();
+        CHECK_EQ(bodies.size(), static_cast<std::size_t>(1));
+        ParsedMenuPost const post = parse_menu_post(bodies[0]);
+        CHECK(ascii_token(post.request_id));
+        CHECK_EQ(post.stream_id, menu_server.active_stream_id());
+        CHECK_EQ(post.menu, std::string("menu-root"));
+        CHECK_EQ(post.item, std::string("node-ok"));
+        CHECK_EQ(post.command, std::string("ok"));
+        CHECK(wait_for_frame(
+            consumer,
+            [](Frame const& f) {
+                MenuNode const* ok = find_frame_node(f, "menu-root", "node-ok");
+                return ok != nullptr && !ok->enabled && (f.kind == ViewKind::Error || f.alarm);
+            },
+            5000, frame));
+        check_log_marker(log_path, L"生产端已接收指令（HTTP 202", 3000);
+        CHECK(menu_server.publish_result(post.request_id, "unchanged", 0));
     }
-    ChildProcess quit;
-    CHECK(quit.start(exe, {L"--scope", scope, L"--quit"}, error));
-    CHECK(quit.wait(15000));
-    CHECK(master.wait(15000));
+    CHECK(wait_for_frame(
+        consumer,
+        [](Frame const& f) {
+            MenuNode const* ok = find_frame_node(f, "menu-root", "node-ok");
+            return ok != nullptr && ok->enabled && (f.kind == ViewKind::Error || f.alarm);
+        },
+        5000, frame));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    CHECK_EQ(data_server.request_count(), 1);
+    {
+        std::string log_bytes;
+        bool exists = false;
+        CHECK(read_file_if_present(log_path, log_bytes, exists));
+        CHECK(exists);
+        CHECK(log_bytes.find("补取") == std::string::npos);
+    }
+
+    stop_isolated_master(exe, scope, master, error);
+    consumer.detach();
     cleanup_isolated_instance(scope, state_dir.path());
 }
 
-TEST(master_rebinding_cancels_queued_menu_clicks) {
-    // 换源是硬门禁：旧源在途指令被取消，旧源待发点击被丢弃，不会串到新地址上；
-    // 换源后的新点击只发给新地址。
-    LoopbackServer old_server;
-    LoopbackServer new_server;
+TEST(master_menu_rapid_clicks_are_distinct_and_pending_per_item) {
+    // 连续点击是各自独立的意图：每个不同叶子各自提交、各自 pending，互不吞并；
+    // 同一项 pending 时再次点击拒绝，结果回来只解除那一项。
+    LoopbackServer data_server;
+    MenuSourceServer menu_server;
     std::string error;
+    CHECK(data_server.start(error));
+    CHECK(menu_server.start(error));
+
+    constexpr int kLeaves = 10;
+    std::string menus = R"json([{"id":"rapid-root","label":"快速菜单","children":[)json";
+    for (int index = 0; index < kLeaves; ++index) {
+        if (index != 0) menus += ",";
+        menus += R"json({"id":"rapid-)json" + std::to_string(index) + R"json(","label":"项)json" +
+                 std::to_string(index) + R"json(","command":"rush-)json" + std::to_string(index) +
+                 R"json("})json";
+    }
+    menus += "]}]";
+    menu_server.set_menus(menus);
+
+    std::wstring const scope = L"menurapid-" + std::to_wstring(::GetCurrentProcessId()) + L"-" +
+                               std::to_wstring(++g_temp_file_counter);
+    TempDirectory state_dir;
+    CHECK(state_dir.create(error));
+    std::wstring const exe = master_executable_path();
+    ChildProcess master;
+    CHECK(start_menu_master(master, exe, scope, state_dir.path(), data_server.url(L"/ok"),
+                            menu_server.url(L"/menu"), error));
+    CHECK(wait_for_control_window(scope, 10000));
+    DisplayFrameConsumer consumer;
+    CHECK(attach_frame_consumer(consumer, scope, 5000, error));
+    Frame frame;
+    CHECK(wait_for_frame(
+        consumer,
+        [](Frame const& f) {
+            MenuNode const* node = find_frame_node(f, "rapid-root", "rapid-0");
+            return node != nullptr && node->enabled;
+        },
+        8000, frame));
+
+    std::wstring const class_name = scoped_name(kControlWindowClassBase, scope);
+    HWND const window = control_find_window(class_name);
+    CHECK(window != nullptr);
+    ControlReply reply = ControlReply::BadRequest;
+    CHECK(send_menu_click(window, "rapid-root", "rapid-0", "rush-0", reply, error));
+    CHECK(reply == ControlReply::Accepted);
+    CHECK(menu_server.wait_for_post(1, 5000));
+    for (int index = 1; index < kLeaves; ++index) {
+        CHECK(send_menu_click(window, "rapid-root", "rapid-" + std::to_string(index),
+                              "rush-" + std::to_string(index), reply, error));
+        CHECK(reply == ControlReply::Accepted);
+    }
+    CHECK(menu_server.wait_for_post(static_cast<std::size_t>(kLeaves), 8000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    std::vector<std::string> bodies = menu_server.post_bodies();
+    CHECK_EQ(bodies.size(), static_cast<std::size_t>(kLeaves));
+    std::vector<int> seen(static_cast<std::size_t>(kLeaves), 0);
+    std::vector<std::string> request_ids;
+    std::string const stream_id = menu_server.active_stream_id();
+    for (std::string const& body : bodies) {
+        ParsedMenuPost const post = parse_menu_post(body);
+        CHECK_EQ(post.stream_id, stream_id);
+        CHECK(ascii_token(post.request_id));
+        CHECK(std::find(request_ids.begin(), request_ids.end(), post.request_id) ==
+              request_ids.end());
+        request_ids.push_back(post.request_id);
+        CHECK_EQ(post.menu, std::string("rapid-root"));
+        CHECK(post.item.rfind("rapid-", 0) == 0);
+        int const index = std::atoi(post.item.substr(6).c_str());
+        CHECK(index >= 0 && index < kLeaves);
+        CHECK_EQ(post.command, std::string("rush-") + std::to_string(index));
+        if (index >= 0 && index < kLeaves) {
+            ++seen[static_cast<std::size_t>(index)];
+        }
+    }
+    for (int index = 0; index < kLeaves; ++index) {
+        CHECK_EQ(seen[static_cast<std::size_t>(index)], 1);
+    }
+
+    // 全部仍在 pending：全树叶子置灰，勾选一个都没被乐观翻过去。
+    CHECK(wait_for_frame(
+        consumer,
+        [](Frame const& f) {
+            for (int index = 0; index < kLeaves; ++index) {
+                MenuNode const* node =
+                    find_frame_node(f, "rapid-root", "rapid-" + std::to_string(index));
+                if (node == nullptr || node->enabled || node->checked) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        5000, frame));
+
+    // 同一项 pending 时再次点击拒绝，不产生额外 POST。
+    CHECK(send_menu_click(window, "rapid-root", "rapid-1", "rush-1", reply, error));
+    CHECK(reply == ControlReply::Rejected);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK_EQ(menu_server.post_count(), kLeaves);
+
+    // 只给 rapid-1 回执：它恢复可点，其它项继续 pending。
+    CHECK(menu_server.publish_result(request_ids[1], "unchanged", 0));
+    CHECK(wait_for_frame(
+        consumer,
+        [](Frame const& f) {
+            MenuNode const* enabled = find_frame_node(f, "rapid-root", "rapid-1");
+            MenuNode const* still_pending = find_frame_node(f, "rapid-root", "rapid-2");
+            return enabled != nullptr && enabled->enabled && still_pending != nullptr &&
+                   !still_pending->enabled;
+        },
+        5000, frame));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK_EQ(data_server.request_count(), 1);
+
+    stop_isolated_master(exe, scope, master, error);
+    consumer.detach();
+    cleanup_isolated_instance(scope, state_dir.path());
+}
+
+TEST(master_menu_failed_post_is_not_retried_and_resyncs) {
+    // POST 未获 202 只报告这一次失败：不自动重发，重新建立菜单连接拿到新 streamId 后再点才发。
+    LoopbackServer data_server;
+    MenuSourceServer menu_server;
+    std::string error;
+    CHECK(data_server.start(error));
+    CHECK(menu_server.start(error));
+    std::string const menus = R"json([{"id":"retry-root","label":"重试菜单","children":[{"id":"retry-leaf","label":"重试项","command":"retry-cmd"}]}])json";
+    menu_server.set_menus(menus);
+
+    std::wstring const scope = L"menuretry-" + std::to_wstring(::GetCurrentProcessId()) + L"-" +
+                               std::to_wstring(++g_temp_file_counter);
+    TempDirectory state_dir;
+    CHECK(state_dir.create(error));
+    std::wstring const exe = master_executable_path();
+    ChildProcess master;
+    CHECK(start_menu_master(master, exe, scope, state_dir.path(), data_server.url(L"/ok"),
+                            menu_server.url(L"/menu"), error));
+    CHECK(wait_for_control_window(scope, 10000));
+    DisplayFrameConsumer consumer;
+    CHECK(attach_frame_consumer(consumer, scope, 5000, error));
+    Frame frame;
+    CHECK(wait_for_frame(
+        consumer,
+        [](Frame const& f) {
+            MenuNode const* node = find_frame_node(f, "retry-root", "retry-leaf");
+            return node != nullptr && node->enabled;
+        },
+        8000, frame));
+
+    std::wstring const class_name = scoped_name(kControlWindowClassBase, scope);
+    HWND const window = control_find_window(class_name);
+    CHECK(window != nullptr);
+    std::wstring const log_path = deskfeed_log_path(scope);
+    CHECK(menu_server.wait_for_get(1, 3000));
+    std::string const first_stream = menu_server.active_stream_id();
+    menu_server.plan_post_response(500, 500);
+
+    ControlReply reply = ControlReply::BadRequest;
+    CHECK(send_menu_click(window, "retry-root", "retry-leaf", "retry-cmd", reply, error));
+    CHECK(reply == ControlReply::Accepted);
+    CHECK(menu_server.wait_for_post(1, 5000));
+    std::string const first_request = parse_menu_post(menu_server.post_bodies()[0]).request_id;
+    CHECK(wait_for_frame(
+        consumer,
+        [](Frame const& f) {
+            MenuNode const* node = find_frame_node(f, "retry-root", "retry-leaf");
+            return node != nullptr && !node->enabled;
+        },
+        1000, frame));
+    check_log_marker(log_path, L"指令提交未获受理（http-status，HTTP 500", 5000);
+
+    // 失败后必须换一条连接重新同步：新连接的 streamId 不同，且没有自动重发旧指令。
+    CHECK(menu_server.wait_for_get(2, 6000));
+    check_log_marker(log_path, L"连接断开", 3000);
+    CHECK(menu_server.active_stream_id() != first_stream);
+    CHECK(wait_for_frame(
+        consumer,
+        [](Frame const& f) {
+            MenuNode const* node = find_frame_node(f, "retry-root", "retry-leaf");
+            return node != nullptr && node->enabled;
+        },
+        5000, frame));
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    CHECK_EQ(menu_server.post_count(), 1);
+
+    // 重新同步之后用户再次点击，才用新 streamId 发新请求。
+    CHECK(send_menu_click(window, "retry-root", "retry-leaf", "retry-cmd", reply, error));
+    CHECK(reply == ControlReply::Accepted);
+    CHECK(menu_server.wait_for_post(2, 5000));
+    {
+        std::vector<std::string> const bodies = menu_server.post_bodies();
+        CHECK_EQ(bodies.size(), static_cast<std::size_t>(2));
+        ParsedMenuPost const post = parse_menu_post(bodies[1]);
+        CHECK_EQ(post.stream_id, menu_server.active_stream_id());
+        CHECK(post.stream_id != first_stream);
+        CHECK(post.request_id != first_request);
+        CHECK_EQ(post.command, std::string("retry-cmd"));
+        CHECK(menu_server.publish_result(post.request_id, "committed", 1));
+    }
+    CHECK(wait_for_frame(
+        consumer,
+        [](Frame const& f) {
+            MenuNode const* node = find_frame_node(f, "retry-root", "retry-leaf");
+            return node != nullptr && node->enabled;
+        },
+        5000, frame));
+    CHECK_EQ(data_server.request_count(), 1);
+
+    stop_isolated_master(exe, scope, master, error);
+    consumer.detach();
+    cleanup_isolated_instance(scope, state_dir.path());
+}
+
+TEST(master_menu_source_switch_cancels_pending_and_clears_tree) {
+    // 换菜单源立即清空旧树、取消旧连接与在途指令、丢弃旧源队列；新点击只走新源，
+    // 旧源的迟到回执不能改新树；省略 --menu-url 则清空菜单源、不再联网。
+    LoopbackServer data_server;
+    MenuSourceServer old_server;
+    MenuSourceServer new_server;
+    std::string error;
+    CHECK(data_server.start(error));
     CHECK(old_server.start(error));
     CHECK(new_server.start(error));
-    old_server.set_first_post_delay_ms(900);
+    std::string const old_menus = R"json([{"id":"old-root","label":"旧菜单","children":[{"id":"old-leaf","label":"旧项","command":"old-cmd"}]}])json";
+    std::string const new_menus = R"json([{"id":"new-root","label":"新菜单","children":[{"id":"new-leaf","label":"新项","command":"new-cmd"}]}])json";
+    old_server.set_menus(old_menus);
+    new_server.set_menus(new_menus);
+    old_server.plan_post_response(202, 1200);
 
-    std::wstring const scope = L"cmdrebind-" + std::to_wstring(::GetCurrentProcessId()) + L"-" +
+    std::wstring const scope = L"menuswitch-" + std::to_wstring(::GetCurrentProcessId()) + L"-" +
                                std::to_wstring(++g_temp_file_counter);
     TempDirectory state_dir;
     CHECK(state_dir.create(error));
     std::wstring const exe = master_executable_path();
     ChildProcess master;
-    CHECK(master.start(exe,
-                       {L"--scope", scope, L"--state-dir", state_dir.path(), L"--headless",
-                        L"--url", old_server.url(L"/ok"), L"--poll-ms", L"30000", L"--retry-ms",
-                        L"10000", L"--timeout-ms", L"3000"},
-                       error));
+    CHECK(start_menu_master(master, exe, scope, state_dir.path(), data_server.url(L"/ok"),
+                            old_server.url(L"/old?x=1"), error));
     CHECK(wait_for_control_window(scope, 10000));
+    DisplayFrameConsumer consumer;
+    CHECK(attach_frame_consumer(consumer, scope, 5000, error));
+    Frame frame;
+    CHECK(wait_for_frame(
+        consumer,
+        [](Frame const& f) {
+            MenuNode const* node = find_frame_node(f, "old-root", "old-leaf");
+            return node != nullptr && node->enabled;
+        },
+        8000, frame));
+
     std::wstring const class_name = scoped_name(kControlWindowClassBase, scope);
     HWND const window = control_find_window(class_name);
     CHECK(window != nullptr);
-    if (window != nullptr) {
-        CHECK(send_menu_click(window, 0, error));
-        CHECK(wait_for_post_bodies(old_server, 1, 5000));
-        CHECK(send_menu_click(window, 1, error));
-        CHECK(send_menu_click(window, 2, error));
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    ControlReply reply = ControlReply::BadRequest;
+    CHECK(send_menu_click(window, "old-root", "old-leaf", "old-cmd", reply, error));
+    CHECK(reply == ControlReply::Accepted);
+    CHECK(old_server.wait_for_post(1, 5000));
+    std::string const old_request = parse_menu_post(old_server.post_bodies()[0]).request_id;
+    CHECK(wait_for_frame(
+        consumer,
+        [](Frame const& f) {
+            MenuNode const* node = find_frame_node(f, "old-root", "old-leaf");
+            return node != nullptr && !node->enabled;
+        },
+        3000, frame));
 
-        ControlRequest apply;
-        apply.op = ControlOp::Command;
-        apply.sender_pid = ::GetCurrentProcessId();
-        apply.args = {L"--url", new_server.url(L"/ok")};
-        ControlReply reply = ControlReply::BadRequest;
-        std::string apply_error;
-        CHECK(control_send_window(window, apply, 3000, reply, apply_error));
-        CHECK(reply == ControlReply::Accepted);
-        check_log_marker(deskfeed_log_path(scope),
-                         L"数据源地址已切换；丢弃 2 条待发指令", 5000);
-        check_log_marker(deskfeed_log_path(scope), L"取消 1 条在途指令回传", 5000);
+    ControlRequest apply;
+    apply.op = ControlOp::Command;
+    apply.sender_pid = ::GetCurrentProcessId();
+    apply.args = {L"--url", data_server.url(L"/ok"), L"--menu-url", new_server.url(L"/new?y=2")};
+    std::string apply_error;
+    CHECK(control_send_window(window, apply, 3000, reply, apply_error));
+    CHECK(reply == ControlReply::Accepted);
 
-        CHECK(send_menu_click(window, 3, error));
-        CHECK(wait_for_post_bodies(new_server, 1, 6000));
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-        std::vector<std::string> const old_bodies = old_server.post_bodies();
-        std::vector<std::string> const new_bodies = new_server.post_bodies();
-        CHECK_EQ(old_bodies.size(), static_cast<std::size_t>(1));
-        CHECK_EQ(new_bodies.size(), static_cast<std::size_t>(1));
-        if (!old_bodies.empty()) {
-            CHECK_EQ(old_bodies[0], menu_click_body(0));
+    // 换源立刻清空旧树（不等新源首包）。
+    CHECK(wait_for_frame(consumer, [](Frame const& f) { return f.menus.empty(); }, 3000, frame));
+    CHECK(old_server.wait_for_disconnect(3000));
+    CHECK(new_server.wait_for_get(1, 5000));
+    CHECK(wait_for_frame(
+        consumer,
+        [](Frame const& f) {
+            MenuNode const* node = find_frame_node(f, "new-root", "new-leaf");
+            return node != nullptr && node->enabled && find_frame_menu(f, "old-root") == nullptr;
+        },
+        5000, frame));
+    {
+        std::vector<MenuSourceServer::Record> const records = new_server.records();
+        bool saw_get = false;
+        for (MenuSourceServer::Record const& record : records) {
+            if (record.method == "GET") {
+                saw_get = true;
+                CHECK_EQ(record.path, std::string("/new?y=2"));
+            }
         }
-        if (!new_bodies.empty()) {
-            CHECK_EQ(new_bodies[0], menu_click_body(3));
-        }
+        CHECK(saw_get);
     }
-    ChildProcess quit;
-    CHECK(quit.start(exe, {L"--scope", scope, L"--quit"}, error));
-    CHECK(quit.wait(15000));
-    CHECK(master.wait(15000));
+
+    CHECK(send_menu_click(window, "new-root", "new-leaf", "new-cmd", reply, error));
+    CHECK(reply == ControlReply::Accepted);
+    CHECK(new_server.wait_for_post(1, 5000));
+    {
+        ParsedMenuPost const post = parse_menu_post(new_server.post_bodies()[0]);
+        CHECK_EQ(post.stream_id, new_server.active_stream_id());
+        CHECK(post.request_id != old_request);
+        CHECK_EQ(post.menu, std::string("new-root"));
+        CHECK_EQ(post.item, std::string("new-leaf"));
+        CHECK_EQ(post.command, std::string("new-cmd"));
+    }
+
+    // 旧源的迟到回执/请求不能出现在新源上，也不会复活旧树或触发补取。
+    std::this_thread::sleep_for(std::chrono::milliseconds(1400));
+    CHECK_EQ(old_server.post_count(), 1);
+    CHECK_EQ(new_server.post_count(), 1);
+    CHECK_EQ(data_server.request_count(), 1);
+    Frame latest;
+    CHECK(wait_for_frame(
+        consumer,
+        [](Frame const& f) {
+            return find_frame_menu(f, "new-root") != nullptr &&
+                   find_frame_menu(f, "old-root") == nullptr;
+        },
+        3000, latest));
+
+    // 省略 --menu-url 即清空菜单源：旧树清空、不连新地址，点击一律拒绝。
+    apply.args = {L"--url", data_server.url(L"/ok")};
+    CHECK(control_send_window(window, apply, 3000, reply, apply_error));
+    CHECK(reply == ControlReply::Accepted);
+    CHECK(wait_for_frame(consumer, [](Frame const& f) { return f.menus.empty(); }, 3000, frame));
+    CHECK(new_server.wait_for_disconnect(3000));
+    CHECK(send_menu_click(window, "new-root", "new-leaf", "new-cmd", reply, error));
+    CHECK(reply == ControlReply::Rejected);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK_EQ(old_server.post_count(), 1);
+    CHECK_EQ(new_server.post_count(), 1);
+    CHECK_EQ(data_server.request_count(), 1);
+    {
+        SettingsFile settings(state_dir.path() + L"\\settings.ini");
+        std::wstring load_error;
+        CHECK(settings.load(load_error));
+        CHECK(settings.read_source().menu_url.empty());
+    }
+
+    stop_isolated_master(exe, scope, master, error);
+    consumer.detach();
+    cleanup_isolated_instance(scope, state_dir.path());
+}
+
+TEST(master_menu_disconnect_greys_then_reconnect_resyncs) {
+    // 连接断开保留最后一份树但整体置灰、点击拒绝；重连首包整份替换并恢复可点，
+    // 旧连接上的 command 与新树不一致时必须拒绝。
+    LoopbackServer data_server;
+    MenuSourceServer menu_server;
+    std::string error;
+    CHECK(data_server.start(error));
+    CHECK(menu_server.start(error));
+    std::string const menus_v1 = R"json([{"id":"resync-root","label":"重连菜单","children":[{"id":"resync-leaf","label":"选项","command":"resync-v1"}]}])json";
+    std::string const menus_v2 = R"json([{"id":"resync-root","label":"重连菜单","children":[{"id":"resync-leaf","label":"选项（新）","command":"resync-v2","checked":true}]}])json";
+    menu_server.set_menus(menus_v1);
+
+    std::wstring const scope = L"menuresync-" + std::to_wstring(::GetCurrentProcessId()) + L"-" +
+                               std::to_wstring(++g_temp_file_counter);
+    TempDirectory state_dir;
+    CHECK(state_dir.create(error));
+    std::wstring const exe = master_executable_path();
+    ChildProcess master;
+    CHECK(start_menu_master(master, exe, scope, state_dir.path(), data_server.url(L"/ok"),
+                            menu_server.url(L"/menu"), error));
+    CHECK(wait_for_control_window(scope, 10000));
+    DisplayFrameConsumer consumer;
+    CHECK(attach_frame_consumer(consumer, scope, 5000, error));
+    Frame frame;
+    CHECK(wait_for_frame(
+        consumer,
+        [](Frame const& f) {
+            MenuNode const* node = find_frame_node(f, "resync-root", "resync-leaf");
+            return node != nullptr && node->enabled && node->command == "resync-v1";
+        },
+        8000, frame));
+    CHECK(menu_server.wait_for_get(1, 3000));
+    std::string const first_stream = menu_server.active_stream_id();
+
+    std::wstring const class_name = scoped_name(kControlWindowClassBase, scope);
+    HWND const window = control_find_window(class_name);
+    CHECK(window != nullptr);
+    std::wstring const log_path = deskfeed_log_path(scope);
+
+    menu_server.set_menus(menus_v2, "epoch-2");
+    menu_server.drop_sse_connection();
+    CHECK(wait_for_frame(
+        consumer,
+        [](Frame const& f) {
+            MenuNode const* node = find_frame_node(f, "resync-root", "resync-leaf");
+            return f.menus.size() == 1 && node != nullptr && !node->enabled;
+        },
+        2000, frame));
+    check_log_marker(log_path, L"连接断开", 3000);
+    ControlReply reply = ControlReply::Accepted;
+    CHECK(send_menu_click(window, "resync-root", "resync-leaf", "resync-v1", reply, error));
+    CHECK(reply == ControlReply::Rejected);
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    CHECK_EQ(menu_server.post_count(), 0);
+
+    CHECK(menu_server.wait_for_get(2, 6000));
+    CHECK(menu_server.active_stream_id() != first_stream);
+    CHECK(wait_for_frame(
+        consumer,
+        [](Frame const& f) {
+            MenuNode const* node = find_frame_node(f, "resync-root", "resync-leaf");
+            return node != nullptr && node->enabled && node->checked &&
+                   node->command == "resync-v2";
+        },
+        5000, frame));
+
+    // 旧连接的 command 不再属于当前树，必须拒绝；新树的 command 才被接受并带新 streamId。
+    CHECK(send_menu_click(window, "resync-root", "resync-leaf", "resync-v1", reply, error));
+    CHECK(reply == ControlReply::Rejected);
+    CHECK(send_menu_click(window, "resync-root", "resync-leaf", "resync-v2", reply, error));
+    CHECK(reply == ControlReply::Accepted);
+    CHECK(menu_server.wait_for_post(1, 5000));
+    {
+        ParsedMenuPost const post = parse_menu_post(menu_server.post_bodies()[0]);
+        CHECK_EQ(post.stream_id, menu_server.active_stream_id());
+        CHECK(post.stream_id != first_stream);
+        CHECK_EQ(post.menu, std::string("resync-root"));
+        CHECK_EQ(post.item, std::string("resync-leaf"));
+        CHECK_EQ(post.command, std::string("resync-v2"));
+        CHECK(menu_server.publish_result(post.request_id, "unchanged", 0));
+    }
+    CHECK(wait_for_frame(
+        consumer,
+        [](Frame const& f) {
+            MenuNode const* node = find_frame_node(f, "resync-root", "resync-leaf");
+            return node != nullptr && node->enabled && node->checked;
+        },
+        5000, frame));
+
+    stop_isolated_master(exe, scope, master, error);
+    consumer.detach();
     cleanup_isolated_instance(scope, state_dir.path());
 }
 

@@ -3,7 +3,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `main.cpp` | `wWinMain`：取命令行，交给 `master_main`。 |
-| `master.h` / `master.cpp` | 主进程全部逻辑：两阶段启动、实例命名空间与安全描述符、单实例仲裁与命令转发、控制窗口处理器、配置事务（校验 → 准备绑定 → 候选落盘 → 提交运行时）、显示面接线（悬浮窗 + 显示邮箱 + 任务栏编排）、取数作业调度与墙钟截止、到期定时器、消息泵、`--inspect` 的 JSON、收尾顺序。 |
+| `master.h` / `master.cpp` | 主进程全部逻辑：两阶段启动、实例命名空间与安全描述符、单实例仲裁与命令转发、控制窗口处理器、配置事务（校验 → 准备绑定 → 候选落盘 → 提交运行时）、显示面接线（悬浮窗 + 显示邮箱 + 任务栏编排）、取数作业调度与墙钟截止、到期定时器、消息泵、菜单状态机与显示合成、`--inspect` 的 JSON、收尾顺序。 |
+| `menu_transport.h` / `menu_transport.cpp` | 菜单源的传输层：SSE 连接线程与重连退避、首条事件门禁、指令 POST 线程、到主进程的有界事件/结果队列（连接状态不会被队满挤掉）、指令请求体拼装。 |
 | `taskbar_supervisor.h` / `taskbar_supervisor.cpp` | 任务栏组件的**主进程侧编排**：按有界的命令行契约异步地请 `deskfeed-inject.exe` 装载/卸载/查询负载，按退避重试，非阻塞回收子进程。它不注入、不碰界面、不读显示邮箱——真正的注入与目标进程选择都在注入器里。 |
 
 ## 两阶段启动：先仲裁，后显示面
@@ -106,7 +107,7 @@ revision，所以单独比较“已发布的配置”是否变化；变化时即
 
 - `menu_url_` 为空时不联网；连接线程（`menu_worker_entry`）阻塞在 `http_sse`，把每条完整 data JSON 交 `menu_event_validate` 后经有界队列与不带指针的唤醒消息送回主线程；断线/坏事件按 200 ms→5 s 退避重连。
 - 状态都在主线程：`menu_state_`（disabled/connecting/connected/disconnected）、`menu_epoch_`、`menu_stream_id_`、`menu_revision_`（新连接首包重置，同连接重复/旧 revision 丢弃，epoch/streamId 变化触发重新同步）。
-- 点击只从当前树解析 `(menu,item)`：必须连接中、所在分组链与叶子均 `enabled`、非 pending；忽略调用方带来的 command 文本，过期/越权/分组/置灰/断线点击直接拒绝。
+- 点击保存调用方带来的 `command`：进队与发出时都要求 `(menu,item)` 当前可达、所在分组链与叶子均 `enabled`、非 pending，且叶子 `command` 与点击携带值逐字一致；过期、已变更、越权、分组、置灰、断线点击直接拒绝，断线与重连会丢弃旧交接队列。
 - 每个 pending 有超时（POST 预算 5 s，202 后等结果 30 s）；POST 只认 202，结果只认当前连接的 `requestId`；失败/未知只通过托盘气泡给通用反馈（无托盘时仅保留状态并记日志），不篡改菜单、不乐观翻勾。
 - 显示合成：`current_effective_menus()` 在断线时把所有节点置灰、pending 叶子禁用；菜单变化有自己的 `menu_view_serial_`，与读数 `health_.revision()` 分开触发显示帧重发。
 - `--inspect` 只暴露脱敏 `menuUrl`、`menuConfigured`、`menuGeneration`、`menuConnection`、`menuRevision`、`menuPendingCount`、`menuFeedback`（仅 status 或 null）与 `menuRootCount`；不暴露 streamId、菜单内容、command 或原始消息。

@@ -248,6 +248,7 @@ target_compile_definitions(deskfeed_payload_test PRIVATE DESKFEED_DLL_TEST_API=1
 add_executable(deskfeed WIN32
     src/master/main.cpp
     src/master/master.cpp
+    src/master/menu_transport.cpp
     src/master/taskbar_supervisor.cpp
     src/widget/deskfeed-widget.manifest
 )

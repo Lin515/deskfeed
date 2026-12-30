@@ -256,6 +256,149 @@ bool parse_menu_node(JsonValue const& element, std::string const& prefix, std::s
     return true;
 }
 
+// 解析事件里的 menus 数组（必填、可空、整棵替换）。只由 menu_event_validate 调用；数据快照
+// 不再有 menus 字段，旧数据里的 menus 按未知字段忽略。
+ValidationResult parse_menus_array(JsonValue const& menus, std::vector<Menu>& out) {
+    if (menus.is_null()) return fail(ValidationKind::MenuShape, "menus 不能用 null");
+    if (!menus.is_array()) return fail(ValidationKind::MenuShape, "menus 必须是数组");
+    if (menus.items.size() > kMaxMenus) {
+        return fail(ValidationKind::MenuLimit,
+                    "menus 有 " + std::to_string(menus.items.size()) + " 棵，超过 " +
+                        std::to_string(kMaxMenus) + " 棵上限");
+    }
+
+    MenuScan scan;
+    std::vector<Menu> parsed;
+    parsed.reserve(menus.items.size());
+    for (std::size_t index = 0; index < menus.items.size(); ++index) {
+        JsonValue const& element = menus.items[index];
+        std::string const prefix = "menus[" + std::to_string(index) + "]";
+        if (!element.is_object()) {
+            return fail(ValidationKind::MenuShape, prefix + " 必须是对象");
+        }
+        // 菜单根也是一个节点，计入总数与 id 命名空间。
+        if (++scan.nodes > kMaxMenuNodes) {
+            return fail(ValidationKind::MenuLimit,
+                        "菜单节点超过 " + std::to_string(kMaxMenuNodes) + " 个");
+        }
+
+        Menu menu;
+        if (!parse_menu_id(element, prefix, scan, menu.id)) return scan.error;
+        if (!parse_menu_text_field(element, "label", prefix, true, scan, menu.label)) {
+            return scan.error;
+        }
+        // 菜单根也是一棵子菜单：不能被点击，所以既不能带 command 也不能带 checked。
+        if (element.member("command") != nullptr) {
+            return fail(ValidationKind::MenuShape, prefix + " 是菜单根，不能带 command");
+        }
+        if (element.member("checked") != nullptr) {
+            return fail(ValidationKind::MenuShape, prefix + " 是菜单根，不能带 checked");
+        }
+        if (element.member("keepOpen") != nullptr) {
+            return fail(ValidationKind::MenuShape, prefix + " 是菜单根，不能带 keepOpen");
+        }
+
+        JsonValue const* children = element.member("children");
+        if (children == nullptr) {
+            return fail(ValidationKind::MenuShape, prefix + " 缺少 children");
+        }
+        if (!children->is_array()) {
+            return fail(ValidationKind::MenuShape, prefix + ".children 必须是数组");
+        }
+        if (children->items.empty()) {
+            return fail(ValidationKind::MenuShape, prefix + ".children 不能是空数组");
+        }
+        if (children->items.size() > kMaxMenuChildren) {
+            return fail(ValidationKind::MenuLimit,
+                        prefix + ".children 有 " + std::to_string(children->items.size()) +
+                            " 项，超过 " + std::to_string(kMaxMenuChildren) + " 项上限");
+        }
+        menu.children.reserve(children->items.size());
+        for (std::size_t child_index = 0; child_index < children->items.size(); ++child_index) {
+            std::string const child_prefix =
+                prefix + ".children[" + std::to_string(child_index) + "]";
+            MenuNode child;
+            if (!parse_menu_node(children->items[child_index], child_prefix, 1, scan, child)) {
+                return scan.error;
+            }
+            menu.children.push_back(std::move(child));
+        }
+        parsed.push_back(std::move(menu));
+    }
+    out = std::move(parsed);
+    return pass();
+}
+
+// 菜单标识：ASCII [A-Za-z0-9_-]{1,128}。epoch / streamId / requestId 共用这一条规则。
+bool is_valid_menu_token(std::string const& text) {
+    if (text.empty() || text.size() > kMaxTokenBytes) return false;
+    for (unsigned char const byte : text) {
+        bool const allowed = (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') ||
+                             (byte >= '0' && byte <= '9') || byte == '_' || byte == '-';
+        if (!allowed) return false;
+    }
+    return true;
+}
+
+ValidationResult require_token(JsonValue const& object, char const* name, std::string& out) {
+    JsonValue const* member = object.member(name);
+    if (member == nullptr) return fail(ValidationKind::RequiredField, std::string("缺少 ") + name);
+    if (!member->is_string()) {
+        return fail(ValidationKind::FieldType, std::string(name) + " 必须是字符串");
+    }
+    if (!is_valid_menu_token(member->text)) {
+        return fail(ValidationKind::Token,
+                    std::string(name) + " 必须匹配 [A-Za-z0-9_-]{1," +
+                        std::to_string(kMaxTokenBytes) + "}");
+    }
+    out = member->text;
+    return pass();
+}
+
+ValidationResult require_revision(JsonValue const& object, long long& out) {
+    JsonValue const* member = object.member("revision");
+    if (member == nullptr) return fail(ValidationKind::RequiredField, "缺少 revision");
+    long long value = 0;
+    if (!member->is_number() || !json_number_as_integer(*member, value)) {
+        return fail(ValidationKind::Revision, "revision 必须是非负安全整数");
+    }
+    if (value < 0 || value > kMaxSafeInteger) {
+        return fail(ValidationKind::Revision, "revision 超出 0.." + std::to_string(kMaxSafeInteger));
+    }
+    out = value;
+    return pass();
+}
+
+// 快照与菜单事件共用的正文外壳：大小、BOM、UTF-8、严格 JSON、根必须是对象。
+ValidationResult parse_root_object(std::string_view body, JsonValue& root) {
+    if (body.size() > kMaxBodyBytes) {
+        return fail(ValidationKind::TooLarge,
+                    "正文 " + std::to_string(body.size()) + " 字节，超过 " +
+                        std::to_string(kMaxBodyBytes) + " 字节上限");
+    }
+
+    // 允许开头的 UTF-8 BOM（EF BB BF），其余位置出现 BOM 一律当普通字符交给 JSON 解析。
+    std::string_view text = body;
+    if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
+        static_cast<unsigned char>(text[1]) == 0xBB &&
+        static_cast<unsigned char>(text[2]) == 0xBF) {
+        text.remove_prefix(3);
+    }
+
+    if (!utf8_validate(text)) {
+        return fail(ValidationKind::Encoding, "正文不是合法 UTF-8");
+    }
+
+    std::string parse_error;
+    if (!json_parse(text, root, parse_error, JsonParseLimits{kMaxJsonDepth})) {
+        return fail(ValidationKind::Parse, parse_error);
+    }
+    if (!root.is_object()) {
+        return fail(ValidationKind::Root, "根值必须是对象");
+    }
+    return pass();
+}
+
 }  // namespace
 
 char const* item_state_name(ItemState state) {
@@ -289,37 +432,19 @@ char const* validation_kind_name(ValidationKind kind) {
         case ValidationKind::Expiry: return "expiry";
         case ValidationKind::MenuShape: return "menu-shape";
         case ValidationKind::MenuLimit: return "menu-limit";
+        case ValidationKind::EventType: return "event-type";
+        case ValidationKind::Token: return "token";
+        case ValidationKind::Revision: return "revision";
+        case ValidationKind::Status: return "status";
+        case ValidationKind::Message: return "message";
     }
     return "unknown";
 }
 
 ValidationResult snapshot_validate(std::string_view body, Snapshot& out) {
-    if (body.size() > kMaxBodyBytes) {
-        return fail(ValidationKind::TooLarge,
-                    "正文 " + std::to_string(body.size()) + " 字节，超过 " +
-                        std::to_string(kMaxBodyBytes) + " 字节上限");
-    }
-
-    // 允许开头的 UTF-8 BOM（EF BB BF），其余位置出现 BOM 一律当普通字符交给 JSON 解析。
-    std::string_view text = body;
-    if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
-        static_cast<unsigned char>(text[1]) == 0xBB &&
-        static_cast<unsigned char>(text[2]) == 0xBF) {
-        text.remove_prefix(3);
-    }
-
-    if (!utf8_validate(text)) {
-        return fail(ValidationKind::Encoding, "正文不是合法 UTF-8");
-    }
-
     JsonValue root;
-    std::string parse_error;
-    if (!json_parse(text, root, parse_error, JsonParseLimits{kMaxJsonDepth})) {
-        return fail(ValidationKind::Parse, parse_error);
-    }
-    if (!root.is_object()) {
-        return fail(ValidationKind::Root, "根值必须是对象");
-    }
+    ValidationResult const root_result = parse_root_object(body, root);
+    if (!root_result.ok) return root_result;
 
     Snapshot snapshot;
 
@@ -474,76 +599,75 @@ ValidationResult snapshot_validate(std::string_view body, Snapshot& out) {
         snapshot.items.push_back(std::move(item));
     }
 
-    if (JsonValue const* menus = root.member("menus"); menus != nullptr) {
-        if (menus->is_null()) return fail(ValidationKind::MenuShape, "menus 不能用 null");
-        if (!menus->is_array()) return fail(ValidationKind::MenuShape, "menus 必须是数组");
-        if (menus->items.size() > kMaxMenus) {
-            return fail(ValidationKind::MenuLimit,
-                        "menus 有 " + std::to_string(menus->items.size()) + " 棵，超过 " +
-                            std::to_string(kMaxMenus) + " 棵上限");
+    // 数据快照不再有 menus：旧生产端仍带 menus 时按未知字段忽略（不校验、不拒绝）。
+    out = std::move(snapshot);
+    return pass();
+}
+
+ValidationResult menu_event_validate(std::string_view body, MenuEvent& out) {
+    JsonValue root;
+    ValidationResult const root_result = parse_root_object(body, root);
+    if (!root_result.ok) return root_result;
+
+    JsonValue const* version = root.member("version");
+    if (version == nullptr) return fail(ValidationKind::Version, "缺少 version");
+    if (!version->is_number()) return fail(ValidationKind::Version, "version 必须是数字 1");
+    if (version->number != 1.0) return fail(ValidationKind::Version, "不支持的 version（只接受 1）");
+
+    JsonValue const* type = root.member("type");
+    if (type == nullptr) return fail(ValidationKind::EventType, "缺少 type");
+    if (!type->is_string()) return fail(ValidationKind::EventType, "type 必须是字符串");
+    if (type->text != "menu.snapshot" && type->text != "command.result") {
+        return fail(ValidationKind::EventType, "不支持的 type：" + type->text);
+    }
+
+    MenuEvent event;
+    event.type = type->text;
+
+    if (event.type == "menu.snapshot") {
+        ValidationResult token = require_token(root, "epoch", event.epoch);
+        if (!token.ok) return token;
+        token = require_token(root, "streamId", event.stream_id);
+        if (!token.ok) return token;
+        ValidationResult revision = require_revision(root, event.revision);
+        if (!revision.ok) return revision;
+        JsonValue const* menus = root.member("menus");
+        if (menus == nullptr) return fail(ValidationKind::RequiredField, "缺少 menus");
+        ValidationResult parsed = parse_menus_array(*menus, event.menus);
+        if (!parsed.ok) return parsed;
+    } else {
+        ValidationResult token = require_token(root, "requestId", event.request_id);
+        if (!token.ok) return token;
+        JsonValue const* status = root.member("status");
+        if (status == nullptr) return fail(ValidationKind::RequiredField, "缺少 status");
+        if (!status->is_string()) return fail(ValidationKind::Status, "status 必须是字符串");
+        if (status->text != "committed" && status->text != "unchanged" &&
+            status->text != "rejected" && status->text != "conflict" &&
+            status->text != "failed") {
+            return fail(ValidationKind::Status,
+                        "status 只允许 committed / unchanged / rejected / conflict / failed，收到 " +
+                            status->text);
         }
-
-        MenuScan scan;
-        snapshot.menus.reserve(menus->items.size());
-        for (std::size_t index = 0; index < menus->items.size(); ++index) {
-            JsonValue const& element = menus->items[index];
-            std::string const prefix = "menus[" + std::to_string(index) + "]";
-            if (!element.is_object()) {
-                return fail(ValidationKind::MenuShape, prefix + " 必须是对象");
+        event.status = status->text;
+        ValidationResult revision = require_revision(root, event.revision);
+        if (!revision.ok) return revision;
+        if (JsonValue const* message = root.member("message"); message != nullptr) {
+            if (message->is_null()) return fail(ValidationKind::FieldType, "message 不能用 null");
+            if (!message->is_string()) return fail(ValidationKind::FieldType, "message 必须是字符串");
+            if (message->text.empty()) return fail(ValidationKind::Message, "message 不能是空字符串");
+            if (message->text.size() > kMaxMessageBytes) {
+                return fail(ValidationKind::FieldLimit,
+                            "message 有 " + std::to_string(message->text.size()) + " 字节，超过 " +
+                                std::to_string(kMaxMessageBytes));
             }
-            // 菜单根也是一个节点，计入总数与 id 命名空间。
-            if (++scan.nodes > kMaxMenuNodes) {
-                return fail(ValidationKind::MenuLimit,
-                            "菜单节点超过 " + std::to_string(kMaxMenuNodes) + " 个");
+            if (has_line_break(message->text)) {
+                return fail(ValidationKind::SingleLine, "message 必须是单行字符串");
             }
-
-            Menu menu;
-            if (!parse_menu_id(element, prefix, scan, menu.id)) return scan.error;
-            if (!parse_menu_text_field(element, "label", prefix, true, scan, menu.label)) {
-                return scan.error;
-            }
-            // 菜单根也是一棵子菜单：不能被点击，所以既不能带 command 也不能带 checked。
-            if (element.member("command") != nullptr) {
-                return fail(ValidationKind::MenuShape, prefix + " 是菜单根，不能带 command");
-            }
-            if (element.member("checked") != nullptr) {
-                return fail(ValidationKind::MenuShape, prefix + " 是菜单根，不能带 checked");
-            }
-            if (element.member("keepOpen") != nullptr) {
-                return fail(ValidationKind::MenuShape, prefix + " 是菜单根，不能带 keepOpen");
-            }
-
-            JsonValue const* children = element.member("children");
-            if (children == nullptr) {
-                return fail(ValidationKind::MenuShape, prefix + " 缺少 children");
-            }
-            if (!children->is_array()) {
-                return fail(ValidationKind::MenuShape, prefix + ".children 必须是数组");
-            }
-            if (children->items.empty()) {
-                return fail(ValidationKind::MenuShape, prefix + ".children 不能是空数组");
-            }
-            if (children->items.size() > kMaxMenuChildren) {
-                return fail(ValidationKind::MenuLimit,
-                            prefix + ".children 有 " + std::to_string(children->items.size()) +
-                                " 项，超过 " + std::to_string(kMaxMenuChildren) + " 项上限");
-            }
-            menu.children.reserve(children->items.size());
-            for (std::size_t child_index = 0; child_index < children->items.size(); ++child_index) {
-                std::string const child_prefix =
-                    prefix + ".children[" + std::to_string(child_index) + "]";
-                MenuNode child;
-                if (!parse_menu_node(children->items[child_index], child_prefix, 1, scan, child)) {
-                    return scan.error;
-                }
-                menu.children.push_back(std::move(child));
-            }
-
-            snapshot.menus.push_back(std::move(menu));
+            event.message = message->text;
         }
     }
 
-    out = std::move(snapshot);
+    out = std::move(event);
     return pass();
 }
 

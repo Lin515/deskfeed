@@ -81,9 +81,6 @@ long long HealthState::next_expiry_ms() const {
 
 View HealthState::view() const {
     View view;
-    // 菜单与读数分开走：失败清零的是读数（染红/ERROR），菜单只在“接纳了新快照”时整份替换。
-    // Unconfigured 时 clear_content 已经把快照清掉，这里自然拿到空表。
-    view.menus = snapshot_.menus;
     bool const failed = failure_ != FailureKind::None;
 
     if (phase_ == Phase::Unconfigured) {

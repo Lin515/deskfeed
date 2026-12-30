@@ -4,7 +4,7 @@
 
 | 文档 | 内容 |
 | --- | --- |
-| [protocol.md](protocol.md) | 快照协议 v1：字段表（含生产端菜单）、容量边界、严格校验、完整替换、失效/恢复/到期、启动行为、指令回传 |
+| [protocol.md](protocol.md) | 数据快照 v1 与独立的菜单源 v1：字段表、容量边界、严格校验、完整替换、失效/恢复/到期、启动行为、菜单 SSE、指令 POST 与回执 |
 | [lifecycle.md](lifecycle.md) | 命令行（含 `--frame-mailbox`）、单实例仲裁、控制通道（含动作请求）、配置事务的失败顺序、URL 持久化与 PID 不持久化、绑定代次、退出码、`--wait-exit-ms` 与“等到实例真的退出”、`--inspect` |
 | [http.md](http.md) | 快照取数与菜单 SSE/指令回传实现：墙钟预算与 45 秒空闲截止、手工有界重定向、禁降级、200 才接纳、正文/事件上限、SSE 分帧与 UTF-8、错误分类及 POST 规则 |
 | [configuration.md](configuration.md) | 设置文件位置与键（含 `[window]` 与 `[taskbar]`）、默认值、原子且不丢其它键的写入、脱敏、隔离开关 |
@@ -22,7 +22,7 @@
 
 - 文档与代码里的实现细节（超时归属、上下限、重定向次数等）必须写成“实现选择”，
   不能写成“用户已确认的协议”。
-- 改动协议相关行为时，`docs/protocol.md`、`schema/snapshot-v1.schema.json` 与
-  `src/core/snapshot.h` 三处必须同时更新。
+- 改动协议相关行为时，`docs/protocol.md`、`schema/snapshot-v1.schema.json`、
+  `schema/menu-v1.schema.json` 与 `src/core/snapshot.h` 必须同时更新。
 - **“已验证/未验证”的结论只在 [testing.md](testing.md) 落检查点**（写清依据的 commit 或产物标识），
   其它文档只引用它，不复述会过期的具体数字；检查点结论不等于正式发布验收。

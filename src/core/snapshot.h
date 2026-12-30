@@ -29,6 +29,8 @@ inline constexpr std::size_t kMaxMenuNodes = 128;  // 含菜单根在内的全�
 inline constexpr std::size_t kMaxMenuChildren = 32;  // 单层子项数
 inline constexpr std::size_t kMaxMenuDepth = 3;
 inline constexpr std::size_t kMaxCommandBytes = 1024;
+inline constexpr std::size_t kMaxTokenBytes = 128;  // epoch / streamId / requestId，ASCII 标识
+inline constexpr std::size_t kMaxMessageBytes = 256;  // command.result 的 message
 inline constexpr long long kMaxSafeInteger = 9007199254740991LL;  // 2^53 - 1
 
 enum class ItemState { Ok, Warn, Error };
@@ -63,11 +65,24 @@ struct Menu {
     std::vector<MenuNode> children;
 };
 
+// 菜单源每次下发的完整事件（docs/protocol.md 的“菜单源”）。menu_event_validate 逐条校验；
+// “首条必须是 menu.snapshot”“同一连接的 revision 单调增长”由主进程跨事件判定，不在这里。
+//   type == "menu.snapshot"：epoch / stream_id / revision / menus 有效；
+//   type == "command.result"：request_id / status / message / revision 有效。
+struct MenuEvent {
+    std::string type;
+    std::string epoch;
+    std::string stream_id;
+    std::string request_id;
+    std::string status;
+    std::string message;
+    long long revision = 0;
+    std::vector<Menu> menus;
+};
+
 struct Snapshot {
     long long version = 0;
     std::vector<SnapshotItem> items;
-    // 生产端菜单（docs/protocol.md 的“生产端菜单”）。空表与“没有这个字段”等价：都表示没有菜单。
-    std::vector<Menu> menus;
     bool has_expires_at = false;
     long long expires_at_ms = 0;  // Unix 毫秒
 
@@ -99,6 +114,11 @@ enum class ValidationKind {
     Expiry,         // expiresAtMs 不是非负安全整数
     MenuShape,      // 菜单节点形状不对：children 与 command 必须二选一，分组不能带 checked
     MenuLimit,      // 菜单的根数、节点总数、单层子项数或层级深度越界
+    EventType,      // 菜单事件的 type 缺失、类型不对或不是已知事件
+    Token,          // epoch / streamId / requestId 不是合法的 ASCII 标识
+    Revision,       // revision 不是整数或不在非负安全整数范围
+    Status,         // command.result 的 status 不在允许集合内
+    Message,        // command.result 的 message 是空字符串
 };
 
 struct ValidationResult {
@@ -109,6 +129,10 @@ struct ValidationResult {
 
 // 正文 -> 快照。允许开头的 UTF-8 BOM；失败时 out 不被使用。
 ValidationResult snapshot_validate(std::string_view body, Snapshot& out);
+
+// 菜单源 SSE 的单个 data JSON -> 事件。版本、type 与对应字段的完整形状都按协议校验；
+// 未知字段忽略。允许开头的 UTF-8 BOM；失败时 out 不被使用。
+ValidationResult menu_event_validate(std::string_view body, MenuEvent& out);
 
 // 便于日志与检查器统一措辞。
 char const* validation_kind_name(ValidationKind kind);

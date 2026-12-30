@@ -17,5 +17,8 @@
 - `--stdin` 按**字节流**读取，管道与文件重定向都支持：管道写端关闭时的
   `ERROR_BROKEN_PIPE` 是正常的流结束，不是读取失败。程序化调用者（起子进程喂管道）与
   shell 的 `< file` 同样可用。
+- 只检查数据快照。数据源不再承载菜单：旧正文里的 `menus` 按未知字段忽略，`--report json`
+  与人类可读摘要都不再输出菜单树。菜单事件（`menu.snapshot` / `command.result`）由核心的
+  `menu_event_validate` 校验，Schema 见 `schema/menu-v1.schema.json`。
 
 用法与退出码的权威说明见 [docs/testing.md](../../../docs/testing.md)。

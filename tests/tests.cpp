@@ -87,9 +87,37 @@ std::string body_with(std::string const& items, std::string const& extra = std::
     return "{\"version\":1,\"items\":" + items + extra + "}";
 }
 
-// 一份带菜单的快照正文：读数留空，菜单原样拼接。
-std::string body_with_menus(std::string const& menus) {
+// 一份仍带旧 menus 字段的数据快照正文：读数留空，menus 原样拼接（现在按未知字段忽略）。
+std::string body_with_legacy_menus(std::string const& menus) {
     return "{\"version\":1,\"items\":[],\"menus\":" + menus + "}";
+}
+
+// 一条完整的 menu.snapshot 事件正文（SSE 单个 data JSON 的形状）。
+std::string menu_snapshot_body(std::string const& menus, std::string const& epoch = "e1",
+                               std::string const& stream_id = "s1", long long revision = 1) {
+    return "{\"version\":1,\"type\":\"menu.snapshot\",\"epoch\":\"" + epoch +
+           "\",\"revision\":" + std::to_string(revision) + ",\"streamId\":\"" + stream_id +
+           "\",\"menus\":" + menus + "}";
+}
+
+MenuEvent must_accept_menu(std::string const& body) {
+    MenuEvent event;
+    ValidationResult const result = menu_event_validate(body, event);
+    if (!result.ok) {
+        testing::report_failure("expected menu event accept, got " +
+                                std::string(validation_kind_name(result.kind)) + ": " +
+                                result.message);
+    }
+    return event;
+}
+
+ValidationKind must_reject_menu(std::string const& body) {
+    MenuEvent event;
+    ValidationResult const result = menu_event_validate(body, event);
+    if (result.ok) {
+        testing::report_failure("expected menu event reject, got accept");
+    }
+    return result.kind;
 }
 
 Snapshot must_accept(std::string const& body) {
@@ -383,21 +411,26 @@ TEST(snapshot_expiry_field) {
 
 // ---- 健康 / 到期状态机 ------------------------------------------------------
 
-TEST(snapshot_accepts_menus) {
-    Snapshot const snapshot = must_accept(body_with_menus(
-        "[{\"id\":\"gpt\",\"label\":\"切换 GPT 账号\",\"children\":["
-        "{\"id\":\"a1\",\"label\":\"主号\",\"command\":\"Switch GPT acc_1\",\"checked\":true,"
-        "\"keepOpen\":true},"
-        "{\"id\":\"a2\",\"label\":\"备用号\",\"command\":\"Switch GPT acc_2\",\"keepOpen\":false},"
-        "{\"id\":\"more\",\"label\":\"更多\",\"enabled\":false,\"children\":["
-        "{\"id\":\"a3\",\"label\":\"小号\",\"command\":\"Switch GPT acc_3\"}]}]}]"));
-    CHECK_EQ(snapshot.menus.size(), 1u);
-    Menu const& menu = snapshot.menus[0];
-    CHECK(menu.id == "gpt");
-    CHECK(menu.label == "切换 GPT 账号");
+TEST(menu_snapshot_accepts_tree) {
+    MenuEvent const event = must_accept_menu(menu_snapshot_body(
+        "[{\"id\":\"sample-menu\",\"label\":\"示例菜单\",\"children\":["
+        "{\"id\":\"sample-item-1\",\"label\":\"选项一\",\"command\":\"do-action-1\","
+        "\"checked\":true,\"keepOpen\":true},"
+        "{\"id\":\"sample-item-2\",\"label\":\"选项二\",\"command\":\"do-action-2\","
+        "\"keepOpen\":false},"
+        "{\"id\":\"sample-more\",\"label\":\"更多\",\"enabled\":false,\"children\":["
+        "{\"id\":\"sample-item-3\",\"label\":\"选项三\",\"command\":\"do-action-3\"}]}]}]"));
+    CHECK(event.type == "menu.snapshot");
+    CHECK(event.epoch == "e1");
+    CHECK(event.stream_id == "s1");
+    CHECK_EQ(event.revision, 1LL);
+    CHECK_EQ(event.menus.size(), 1u);
+    Menu const& menu = event.menus[0];
+    CHECK(menu.id == "sample-menu");
+    CHECK(menu.label == "示例菜单");
     CHECK_EQ(menu.children.size(), 3u);
     // 叶子：指令原样保留，√ 照收到的样子记。
-    CHECK(menu.children[0].command == "Switch GPT acc_1");
+    CHECK(menu.children[0].command == "do-action-1");
     CHECK(menu.children[0].checked);
     CHECK(menu.children[0].keep_open);
     CHECK(!menu.children[1].checked);
@@ -410,84 +443,88 @@ TEST(snapshot_accepts_menus) {
     CHECK_EQ(menu.children[2].children.size(), 1u);
     CHECK(!menu.children[2].children[0].keep_open);
 
-    // 没有 menus 字段的快照照旧合法；空的 menus 数组与"没有这个字段"等价。
-    CHECK(must_accept(body_with("[]")).menus.empty());
-    CHECK(must_accept(body_with_menus("[]")).menus.empty());
+    // menus 必填但允许空数组：空菜单数组表示当前没有菜单。
+    CHECK(must_accept_menu(menu_snapshot_body("[]")).menus.empty());
     // 未知字段在各层仍被忽略（菜单也不破例）。
-    CHECK_EQ(must_accept(body_with_menus(
+    CHECK_EQ(must_accept_menu(menu_snapshot_body(
                  "[{\"id\":\"m\",\"label\":\"L\",\"whatever\":1,\"children\":["
                  "{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\",\"future\":true}]}]"))
                  .menus.size(),
              1u);
 }
 
-TEST(snapshot_menu_shape_rules) {
+TEST(menu_snapshot_shape_rules) {
     // 分组与叶子必须二选一。
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"m\",\"label\":\"L\",\"children\":[{\"id\":\"n\",\"label\":\"N\"}]}]")) ==
           ValidationKind::MenuShape);
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"m\",\"label\":\"L\",\"children\":["
               "{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\","
               "\"children\":[{\"id\":\"o\",\"label\":\"O\",\"command\":\"D\"}]}]}]")) ==
           ValidationKind::MenuShape);
     // 分组不能带 checked（带 false 也不行：分组没有"状态"这回事）。
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"m\",\"label\":\"L\",\"children\":["
               "{\"id\":\"n\",\"label\":\"N\",\"checked\":false,"
               "\"children\":[{\"id\":\"o\",\"label\":\"O\",\"command\":\"D\"}]}]}]")) ==
           ValidationKind::MenuShape);
     // 菜单根也是一棵子菜单：必须有非空 children，且不能带 command。
-    CHECK(must_reject(body_with_menus("[{\"id\":\"m\",\"label\":\"L\"}]")) == ValidationKind::MenuShape);
-    CHECK(must_reject(body_with_menus("[{\"id\":\"m\",\"label\":\"L\",\"children\":[]}]")) ==
+    CHECK(must_reject_menu(menu_snapshot_body("[{\"id\":\"m\",\"label\":\"L\"}]")) == ValidationKind::MenuShape);
+    CHECK(must_reject_menu(menu_snapshot_body("[{\"id\":\"m\",\"label\":\"L\",\"children\":[]}]")) ==
           ValidationKind::MenuShape);
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"m\",\"label\":\"L\",\"command\":\"C\","
               "\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":\"D\"}]}]")) ==
           ValidationKind::MenuShape);
     // 类型层面。
-    CHECK(must_reject("{\"version\":1,\"items\":[],\"menus\":null}") == ValidationKind::MenuShape);
-    CHECK(must_reject("{\"version\":1,\"items\":[],\"menus\":{}}") == ValidationKind::MenuShape);
-    CHECK(must_reject(body_with_menus("[1]")) == ValidationKind::MenuShape);
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu("{\"version\":1,\"type\":\"menu.snapshot\",\"epoch\":\"e\",\"streamId\":\"s\","
+              "\"revision\":1,\"menus\":null}") == ValidationKind::MenuShape);
+    CHECK(must_reject_menu("{\"version\":1,\"type\":\"menu.snapshot\",\"epoch\":\"e\",\"streamId\":\"s\","
+              "\"revision\":1,\"menus\":{}}") == ValidationKind::MenuShape);
+    CHECK(must_reject_menu(menu_snapshot_body("[1]")) == ValidationKind::MenuShape);
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"m\",\"label\":\"L\",\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":1}]}]")) ==
           ValidationKind::FieldType);
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"m\",\"label\":\"L\",\"children\":["
               "{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\",\"checked\":null}]}]")) ==
           ValidationKind::FieldType);
     // keepOpen 只允许出现在叶子上：根与分组带（true 或 false）都拒绝；叶子类型不对也拒绝。
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"m\",\"label\":\"L\",\"keepOpen\":true,\"children\":["
               "{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\"}]}]")) == ValidationKind::MenuShape);
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"m\",\"label\":\"L\",\"keepOpen\":false,\"children\":["
               "{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\"}]}]")) == ValidationKind::MenuShape);
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"m\",\"label\":\"L\",\"children\":["
               "{\"id\":\"g\",\"label\":\"G\",\"keepOpen\":true,\"children\":["
               "{\"id\":\"o\",\"label\":\"O\",\"command\":\"D\"}]}]}]")) ==
           ValidationKind::MenuShape);
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"m\",\"label\":\"L\",\"children\":["
               "{\"id\":\"g\",\"label\":\"G\",\"keepOpen\":false,\"children\":["
               "{\"id\":\"o\",\"label\":\"O\",\"command\":\"D\"}]}]}]")) ==
           ValidationKind::MenuShape);
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"m\",\"label\":\"L\",\"children\":["
               "{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\",\"keepOpen\":null}]}]")) ==
           ValidationKind::FieldType);
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"m\",\"label\":\"L\",\"children\":["
               "{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\",\"keepOpen\":\"true\"}]}]")) ==
           ValidationKind::FieldType);
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"m\",\"label\":\"L\",\"children\":["
               "{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\",\"keepOpen\":1}]}]")) ==
           ValidationKind::FieldType);
+    // menus 必填（可空数组，但不能省略、null 或对象）。
+    CHECK(must_reject_menu("{\"version\":1,\"type\":\"menu.snapshot\",\"epoch\":\"e\",\"streamId\":\"s\","
+              "\"revision\":1}") == ValidationKind::RequiredField);
 }
 
-TEST(snapshot_menu_limits) {
+TEST(menu_snapshot_limits) {
     // 根数上限。
     {
         std::string menus;
@@ -496,7 +533,7 @@ TEST(snapshot_menu_limits) {
             menus += "{\"id\":\"m" + std::to_string(index) + "\",\"label\":\"L\",\"children\":["
                      "{\"id\":\"n" + std::to_string(index) + "\",\"label\":\"N\",\"command\":\"C\"}]}";
         }
-        CHECK(must_reject(body_with_menus("[" + menus + "]")) == ValidationKind::MenuLimit);
+        CHECK(must_reject_menu(menu_snapshot_body("[" + menus + "]")) == ValidationKind::MenuLimit);
     }
     // 单层子项数上限。
     {
@@ -505,12 +542,12 @@ TEST(snapshot_menu_limits) {
             if (!children.empty()) children += ",";
             children += "{\"id\":\"n" + std::to_string(index) + "\",\"label\":\"N\",\"command\":\"C\"}";
         }
-        CHECK(must_reject(body_with_menus(
+        CHECK(must_reject_menu(menu_snapshot_body(
                   "[{\"id\":\"m\",\"label\":\"L\",\"children\":[" + children + "]}]")) ==
               ValidationKind::MenuLimit);
     }
     // 层级深度：菜单根之下最多 kMaxMenuDepth 级。
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"m\",\"label\":\"L\",\"children\":["
               "{\"id\":\"d1\",\"label\":\"1\",\"children\":["
               "{\"id\":\"d2\",\"label\":\"2\",\"children\":["
@@ -534,23 +571,23 @@ TEST(snapshot_menu_limits) {
             }
             return "[" + menus + "]";
         };
-        CHECK(must_reject(body_with_menus(menus_with(kMaxMenuChildren))) == ValidationKind::MenuLimit);
-        CHECK_EQ(must_accept(body_with_menus(menus_with(kMaxMenuChildren - 1))).menus.size(), kMaxMenus);
+        CHECK(must_reject_menu(menu_snapshot_body(menus_with(kMaxMenuChildren))) == ValidationKind::MenuLimit);
+        CHECK_EQ(must_accept_menu(menu_snapshot_body(menus_with(kMaxMenuChildren - 1))).menus.size(), kMaxMenus);
     }
     // 字段上限：id / label / command。
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"" + std::string(kMaxIdBytes + 1, 'i') +
               "\",\"label\":\"L\",\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\"}]}]")) ==
           ValidationKind::FieldLimit);
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"m\",\"label\":\"" + std::string(kMaxLabelBytes + 1, 'l') +
               "\",\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\"}]}]")) ==
           ValidationKind::FieldLimit);
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"m\",\"label\":\"L\",\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":\"" +
               std::string(kMaxCommandBytes + 1, 'c') + "\"}]}]")) == ValidationKind::FieldLimit);
     // 上限本身是合法的。
-    CHECK_EQ(must_accept(body_with_menus(
+    CHECK_EQ(must_accept_menu(menu_snapshot_body(
                  "[{\"id\":\"" + std::string(kMaxIdBytes, 'i') + "\",\"label\":\"" +
                  std::string(kMaxLabelBytes, 'l') + "\",\"children\":[{\"id\":\"n\",\"label\":\"N\","
                  "\"command\":\"" + std::string(kMaxCommandBytes, 'c') + "\"}]}]"))
@@ -558,90 +595,237 @@ TEST(snapshot_menu_limits) {
              1u);
 }
 
-TEST(snapshot_menu_text_rules) {
+TEST(menu_snapshot_text_rules) {
     // 标签与指令都不能是空白或空串——空白的菜单标题在界面上没有意义。
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"m\",\"label\":\"\",\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\"}]}]")) ==
           ValidationKind::MenuShape);
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"m\",\"label\":\" \\t \",\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\"}]}]")) ==
           ValidationKind::Blank);
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"m\",\"label\":\"L\",\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":\"  \"}]}]")) ==
           ValidationKind::Blank);
-    // 单行判据与 items 一致：含 VF/NEL/LS 等硬换行都拒。
-    CHECK(must_reject(body_with_menus(
+    // 单行判据与 items 一致：含 VT/NEL/LS 等硬换行都拒。
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"m\",\"label\":\"a\\nb\",\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\"}]}]")) ==
           ValidationKind::SingleLine);
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"m\",\"label\":\"L\",\"children\":[{\"id\":\"n\",\"label\":\"a\\u2028b\",\"command\":\"C\"}]}]")) ==
           ValidationKind::SingleLine);
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"m\",\"label\":\"L\",\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":\"a\\u2029b\"}]}]")) ==
           ValidationKind::SingleLine);
     // id 跨层唯一：菜单根与节点共用一个命名空间。
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"dup\",\"label\":\"L\",\"children\":[{\"id\":\"dup\",\"label\":\"N\",\"command\":\"C\"}]}]")) ==
           ValidationKind::DuplicateId);
-    CHECK(must_reject(body_with_menus(
+    CHECK(must_reject_menu(menu_snapshot_body(
               "[{\"id\":\"m1\",\"label\":\"L\",\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\"}]},"
               "{\"id\":\"m2\",\"label\":\"L\",\"children\":[{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\"}]}]")) ==
           ValidationKind::DuplicateId);
 }
 
-TEST(health_waiting_then_error) {
-    HealthState health;
-    health.set_configured(true);
-    CHECK(health.view().kind == ViewKind::Waiting);
+TEST(menu_event_envelope_rules) {
+    auto snapshot_with = [](std::string const& epoch, std::string const& stream_id,
+                           std::string const& revision, std::string const& menus) {
+        return "{\"version\":1,\"type\":\"menu.snapshot\",\"epoch\":\"" + epoch +
+               "\",\"streamId\":\"" + stream_id + "\",\"revision\":" + revision +
+               ",\"menus\":" + menus + "}";
+    };
 
-    health.apply_failure(FailureKind::Transport, "连不上", 1000);
-    View const view = health.view();
-    CHECK(view.kind == ViewKind::Error);
-    CHECK(view.alarm);
-    CHECK_EQ(view.reason, std::string("连不上"));
+    // 版本：与数据快照同一条按数值判定的规则。
+    CHECK_EQ(must_accept_menu(menu_snapshot_body("[]", "e", "s", 0)).revision, 0LL);
+    CHECK_EQ(must_accept_menu(snapshot_with("e", "s", "1.0", "[]")).revision, 1LL);
+    CHECK_EQ(must_accept_menu(snapshot_with("e", "s", "1e0", "[]")).revision, 1LL);
+    CHECK_EQ(must_accept_menu(snapshot_with("e", "s", "9007199254740991", "[]")).revision,
+          kMaxSafeInteger);
+    CHECK(must_reject_menu("{\"type\":\"menu.snapshot\",\"epoch\":\"e\",\"streamId\":\"s\","
+              "\"revision\":1,\"menus\":[]}") == ValidationKind::Version);
+    CHECK(must_reject_menu("{\"version\":2,\"type\":\"menu.snapshot\",\"epoch\":\"e\",\"streamId\":\"s\","
+              "\"revision\":1,\"menus\":[]}") == ValidationKind::Version);
+    CHECK(must_reject_menu("{\"version\":\"1\",\"type\":\"menu.snapshot\",\"epoch\":\"e\",\"streamId\":\"s\","
+              "\"revision\":1,\"menus\":[]}") == ValidationKind::Version);
+
+    // type 必填且只认两种事件。
+    CHECK(must_reject_menu("{\"version\":1,\"epoch\":\"e\",\"streamId\":\"s\",\"revision\":1,\"menus\":[]}") ==
+          ValidationKind::EventType);
+    CHECK(must_reject_menu("{\"version\":1,\"type\":1,\"epoch\":\"e\",\"streamId\":\"s\",\"revision\":1,\"menus\":[]}") ==
+          ValidationKind::EventType);
+    CHECK(must_reject_menu("{\"version\":1,\"type\":\"menu.other\",\"epoch\":\"e\",\"streamId\":\"s\",\"revision\":1,\"menus\":[]}") ==
+          ValidationKind::EventType);
+
+    // 正文外壳：BOM 允许；大小、UTF-8、JSON、根类型与数据快照共用判据。
+    CHECK(must_accept_menu(std::string("\xEF\xBB\xBF") + menu_snapshot_body("[]")).menus.empty());
+    CHECK(must_reject_menu(std::string(kMaxBodyBytes + 1, ' ')) == ValidationKind::TooLarge);
+    CHECK(must_reject_menu("{\"version\":1,\"type\":\"\xFF\"}") == ValidationKind::Encoding);
+    CHECK(must_reject_menu("{") == ValidationKind::Parse);
+    CHECK(must_reject_menu("[]") == ValidationKind::Root);
+
+    // epoch / streamId：必填、ASCII [A-Za-z0-9_-]{1,128}。
+    CHECK(must_reject_menu("{\"version\":1,\"type\":\"menu.snapshot\",\"streamId\":\"s\",\"revision\":1,\"menus\":[]}") ==
+          ValidationKind::RequiredField);
+    CHECK(must_reject_menu("{\"version\":1,\"type\":\"menu.snapshot\",\"epoch\":\"e\",\"revision\":1,\"menus\":[]}") ==
+          ValidationKind::RequiredField);
+    CHECK(must_reject_menu(snapshot_with("", "s", "1", "[]")) == ValidationKind::Token);
+    CHECK(must_reject_menu(snapshot_with("bad epoch", "s", "1", "[]")) == ValidationKind::Token);
+    CHECK(must_reject_menu(snapshot_with("bad/epoch", "s", "1", "[]")) == ValidationKind::Token);
+    CHECK(must_reject_menu(snapshot_with("中文", "s", "1", "[]")) == ValidationKind::Token);
+    CHECK(must_reject_menu(snapshot_with(std::string(kMaxTokenBytes + 1, 'e'), "s", "1", "[]")) ==
+          ValidationKind::Token);
+    CHECK(must_reject_menu(snapshot_with("e", "bad id", "1", "[]")) == ValidationKind::Token);
+    CHECK(must_reject_menu(snapshot_with("e", std::string(kMaxTokenBytes + 1, 's'), "1", "[]")) ==
+          ValidationKind::Token);
+    CHECK(must_reject_menu("{\"version\":1,\"type\":\"menu.snapshot\",\"epoch\":1,\"streamId\":\"s\",\"revision\":1,\"menus\":[]}") ==
+          ValidationKind::FieldType);
+    // 上限本身合法：128 个字母数字下划线连字符。
+    std::string const long_token = "A" + std::string(kMaxTokenBytes - 1, 'z');
+    CHECK_EQ(must_accept_menu(snapshot_with(long_token, long_token, "1", "[]")).epoch.size(),
+             kMaxTokenBytes);
+    CHECK_EQ(must_accept_menu(snapshot_with(long_token, long_token, "1", "[]")).stream_id.size(),
+             kMaxTokenBytes);
+
+    // revision：必填、非负安全整数，按数值判定。
+    CHECK(must_reject_menu("{\"version\":1,\"type\":\"menu.snapshot\",\"epoch\":\"e\",\"streamId\":\"s\",\"menus\":[]}") ==
+          ValidationKind::RequiredField);
+    CHECK(must_reject_menu(snapshot_with("e", "s", "-1", "[]")) == ValidationKind::Revision);
+    CHECK(must_reject_menu(snapshot_with("e", "s", "1.5", "[]")) == ValidationKind::Revision);
+    CHECK(must_reject_menu(snapshot_with("e", "s", "9007199254740992", "[]")) ==
+          ValidationKind::Revision);
+    CHECK(must_reject_menu(snapshot_with("e", "s", "\"1\"", "[]")) == ValidationKind::Revision);
+    CHECK(must_reject_menu(snapshot_with("e", "s", "null", "[]")) == ValidationKind::Revision);
+
+    // 未知字段忽略（顶层与菜单树内）。
+    MenuEvent const extra = must_accept_menu(
+        "{\"version\":1,\"type\":\"menu.snapshot\",\"epoch\":\"e\",\"streamId\":\"s\","
+        "\"revision\":1,\"menus\":[],\"future\":{\"x\":1},\"requestId\":\"ignored\",\"status\":\"failed\"}");
+    CHECK(extra.request_id.empty());
+    CHECK(extra.status.empty());
+    CHECK(extra.menus.empty());
 }
 
-TEST(health_no_url_is_error) {
-    HealthState health;
-    View const view = health.view();
-    CHECK(view.kind == ViewKind::Error);
-    CHECK(view.failure == FailureKind::NoUrl);
+TEST(command_result_event_rules) {
+    auto body = [](std::string const& fields) {
+        return "{\"version\":1,\"type\":\"command.result\"," + fields + "}";
+    };
+    MenuEvent const committed = must_accept_menu(
+        body("\"requestId\":\"req_1\",\"status\":\"committed\",\"revision\":7"));
+    CHECK(committed.type == "command.result");
+    CHECK(committed.request_id == "req_1");
+    CHECK(committed.status == "committed");
+    CHECK_EQ(committed.revision, 7LL);
+    CHECK(committed.message.empty());
+    CHECK(committed.epoch.empty());
+    CHECK(committed.stream_id.empty());
+    CHECK(committed.menus.empty());
+
+    // 五种 status 都接纳；message 可选，原样保留。
+    CHECK(must_accept_menu(body("\"requestId\":\"r\",\"status\":\"unchanged\",\"revision\":0")).status ==
+          "unchanged");
+    CHECK(must_accept_menu(body("\"requestId\":\"r\",\"status\":\"rejected\",\"revision\":1")).status ==
+          "rejected");
+    CHECK(must_accept_menu(body("\"requestId\":\"r\",\"status\":\"conflict\",\"revision\":2")).status ==
+          "conflict");
+    CHECK(must_accept_menu(body("\"requestId\":\"r\",\"status\":\"failed\",\"revision\":3")).status ==
+          "failed");
+    CHECK(must_accept_menu(body(
+              "\"requestId\":\"r\",\"status\":\"failed\",\"revision\":3,\"message\":\"上游拒绝\""))
+              .message == "上游拒绝");
+    // 未知字段忽略：command.result 不读取 epoch / streamId / menus。
+    MenuEvent const extra = must_accept_menu(body(
+        "\"requestId\":\"r\",\"status\":\"committed\",\"revision\":1,"
+        "\"epoch\":\"e\",\"streamId\":\"s\",\"menus\":[]"));
+    CHECK(extra.epoch.empty());
+    CHECK(extra.stream_id.empty());
+    CHECK(extra.menus.empty());
+
+    // 包络字段缺失与非法。
+    CHECK(must_reject_menu("{\"version\":1,\"type\":\"command.result\",\"status\":\"committed\",\"revision\":1}") ==
+          ValidationKind::RequiredField);
+    CHECK(must_reject_menu(body("\"requestId\":\"r\",\"revision\":1")) == ValidationKind::RequiredField);
+    CHECK(must_reject_menu(body("\"requestId\":\"r\",\"status\":\"committed\"")) ==
+          ValidationKind::RequiredField);
+    CHECK(must_reject_menu(body("\"requestId\":\"r\",\"status\":\"done\",\"revision\":1")) ==
+          ValidationKind::Status);
+    CHECK(must_reject_menu(body("\"requestId\":\"r\",\"status\":1,\"revision\":1")) ==
+          ValidationKind::Status);
+    CHECK(must_reject_menu(body("\"requestId\":\"\",\"status\":\"committed\",\"revision\":1")) ==
+          ValidationKind::Token);
+    CHECK(must_reject_menu(body("\"requestId\":\"bad id\",\"status\":\"committed\",\"revision\":1")) ==
+          ValidationKind::Token);
+    CHECK(must_reject_menu(body("\"requestId\":\"bad/id\",\"status\":\"committed\",\"revision\":1")) ==
+          ValidationKind::Token);
+    CHECK(must_reject_menu(body("\"requestId\":\"" + std::string(kMaxTokenBytes + 1, 'r') +
+              "\",\"status\":\"committed\",\"revision\":1")) == ValidationKind::Token);
+    CHECK(must_reject_menu(body("\"requestId\":\"r\",\"status\":\"committed\",\"revision\":-1")) ==
+          ValidationKind::Revision);
+    CHECK(must_reject_menu(body("\"requestId\":\"r\",\"status\":\"committed\",\"revision\":1.5")) ==
+          ValidationKind::Revision);
+    CHECK(must_reject_menu(body("\"requestId\":\"r\",\"status\":\"committed\",\"revision\":9007199254740992")) ==
+          ValidationKind::Revision);
+
+    // message 可选：非空、单行、纯文本，UTF-8 字节不超过 kMaxMessageBytes。
+    CHECK_EQ(must_accept_menu(body(
+                 "\"requestId\":\"r\",\"status\":\"failed\",\"revision\":1,\"message\":\"" +
+                 std::string(kMaxMessageBytes, 'm') + "\""))
+                 .message.size(),
+             kMaxMessageBytes);
+    CHECK(must_reject_menu(body(
+              "\"requestId\":\"r\",\"status\":\"failed\",\"revision\":1,\"message\":\"\"")) ==
+          ValidationKind::Message);
+    CHECK(must_reject_menu(body(
+              "\"requestId\":\"r\",\"status\":\"failed\",\"revision\":1,\"message\":\"" +
+              std::string(kMaxMessageBytes + 1, 'm') + "\"")) == ValidationKind::FieldLimit);
+    CHECK(must_reject_menu(body(
+              "\"requestId\":\"r\",\"status\":\"failed\",\"revision\":1,\"message\":\"a\\nb\"")) ==
+          ValidationKind::SingleLine);
+    CHECK(must_reject_menu(body(
+              "\"requestId\":\"r\",\"status\":\"failed\",\"revision\":1,\"message\":\"a\\u2028b\"")) ==
+          ValidationKind::SingleLine);
+    CHECK(must_reject_menu(body(
+              "\"requestId\":\"r\",\"status\":\"failed\",\"revision\":1,\"message\":null")) ==
+          ValidationKind::FieldType);
+    CHECK(must_reject_menu(body(
+              "\"requestId\":\"r\",\"status\":\"failed\",\"revision\":1,\"message\":1")) ==
+          ValidationKind::FieldType);
+    // 多字节 UTF-8 按字节数计：85 个汉字是 255 字节（合法），86 个是 258 字节（超限）。
+    std::string chinese_ok;
+    for (int index = 0; index < 85; ++index) chinese_ok += "汉";
+    CHECK_EQ(must_accept_menu(body(
+                 "\"requestId\":\"r\",\"status\":\"failed\",\"revision\":1,\"message\":\"" +
+                 chinese_ok + "\""))
+                 .message.size(),
+             std::size_t(255));
+    std::string const chinese_too_long = chinese_ok + "汉";
+    CHECK(must_reject_menu(body(
+              "\"requestId\":\"r\",\"status\":\"failed\",\"revision\":1,\"message\":\"" +
+              chinese_too_long + "\"")) == ValidationKind::FieldLimit);
 }
 
-TEST(health_failure_keeps_values_and_colours_them) {
-    HealthState health;
-    health.set_configured(true);
-    health.apply_snapshot(must_accept(body_with(one_item())), 1000);
-    CHECK(!health.view().alarm);
-
-    health.apply_failure(FailureKind::Timeout, "超时", 2000);
-    View const view = health.view();
-    CHECK(view.kind == ViewKind::Content);
-    CHECK(view.alarm);
-    CHECK_EQ(view.items.size(), static_cast<std::size_t>(1));
-    CHECK_EQ(view.items[0].value, std::string("54"));
+TEST(snapshot_ignores_legacy_menus_field) {
+    // 原 version:1 数据 GET 保持：menus 现在是未知字段，旧形状（甚至非法形状）不再校验。
+    CHECK_EQ(must_accept(body_with(one_item(), ",\"menus\":null")).items.size(), 1u);
+    must_accept(body_with(one_item(), ",\"menus\":{}"));
+    Snapshot const snapshot = must_accept(body_with(
+        one_item(),
+        ",\"menus\":[{\"id\":\"m\",\"label\":\"L\",\"children\":["
+        "{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\",\"keepOpen\":true}]}]"));
+    CHECK_EQ(snapshot.items.size(), 1u);
+    CHECK_EQ(snapshot.version, 1LL);
 }
 
-TEST(health_keeps_menus_through_failure_and_replaces_them_on_accept) {
+TEST(health_view_leaves_menus_to_the_menu_source) {
     HealthState health;
     health.set_configured(true);
-    health.apply_snapshot(
-        must_accept(body_with_menus(
-            "[{\"id\":\"gpt\",\"label\":\"切换 GPT 账号\",\"children\":"
-            "[{\"id\":\"a\",\"label\":\"主号\",\"command\":\"Switch GPT a\",\"checked\":true}]}]")),
-        1000);
-    CHECK_EQ(health.view().menus.size(), static_cast<std::size_t>(1));
-
-    // 失败只染红读数：菜单不是读数，协议要求这段时间菜单仍在、仍可点。
+    // 数据快照不再承载菜单：旧正文带 menus 也只是忽略，health 不会把它放进 View。
+    health.apply_snapshot(must_accept(body_with_legacy_menus(
+        "[{\"id\":\"m\",\"label\":\"L\",\"children\":[{\"id\":\"a\",\"label\":\"A\",\"command\":\"C\"}]}]")), 1000);
+    CHECK(health.view().menus.empty());
+    // 失败只染红读数；菜单源独立于读数健康，由主进程把当前菜单树合成进 View.menus。
     health.apply_failure(FailureKind::Transport, "连不上", 2000);
     View const failed = health.view();
     CHECK(failed.alarm);
-    CHECK_EQ(failed.menus.size(), static_cast<std::size_t>(1));
-    CHECK_EQ(failed.menus[0].label, std::string("切换 GPT 账号"));
-    CHECK_EQ(failed.menus[0].children.size(), static_cast<std::size_t>(1));
-    CHECK(failed.menus[0].children[0].checked);
-
-    // 下一份合法快照整份替换菜单：没有 menus 就是没有菜单，不找回旧的。
+    CHECK(failed.menus.empty());
     health.apply_snapshot(must_accept(body_with(one_item())), 3000);
     CHECK(health.view().menus.empty());
 }
@@ -920,14 +1104,14 @@ TEST(control_roundtrip) {
     ControlRequest command;
     command.op = ControlOp::MenuCommand;
     command.sender_pid = 77;
-    command.args = {L"gpt-accounts", L"gpt-acc-2", L"Switch GPT acc_91c2 \"quoted\" & more"};
+    command.args = {L"sample-menu", L"sample-item-2", L"Do action 2 \"quoted\" & more"};
     std::string command_error;
     CHECK(control_decode(control_encode(command), decoded, command_error));
     CHECK(decoded.op == ControlOp::MenuCommand);
     CHECK_EQ(decoded.args.size(), static_cast<std::size_t>(3));
-    CHECK_EQ(decoded.args[0], std::wstring(L"gpt-accounts"));
-    CHECK_EQ(decoded.args[1], std::wstring(L"gpt-acc-2"));
-    CHECK_EQ(decoded.args[2], std::wstring(L"Switch GPT acc_91c2 \"quoted\" & more"));
+    CHECK_EQ(decoded.args[0], std::wstring(L"sample-menu"));
+    CHECK_EQ(decoded.args[1], std::wstring(L"sample-item-2"));
+    CHECK_EQ(decoded.args[2], std::wstring(L"Do action 2 \"quoted\" & more"));
 }
 
 TEST(control_rejects_corrupt_payloads) {
@@ -1686,16 +1870,16 @@ TEST(frame_decode_rejects_inconsistent_payloads) {
 TEST(frame_roundtrip_preserves_menus) {
     Frame frame = sample_frame();
     Menu root;
-    root.id = "gpt-accounts";
-    root.label = "切换 GPT 账号";
+    root.id = "sample-menu";
+    root.label = "示例菜单";
     root.children.push_back(
-        MenuNode{"gpt-acc-1", "主号", "Switch GPT acc-1", true, true, {}, true});
-    root.children.push_back(MenuNode{"gpt-acc-2", "备用号（额度用完）", "Switch GPT acc-2", false,
+        MenuNode{"sample-item-1", "选项一", "do-action-1", true, true, {}, true});
+    root.children.push_back(MenuNode{"sample-item-2", "选项二（不可用）", "do-action-2", false,
                                      false, {}});
     MenuNode more;
-    more.id = "gpt-more";
+    more.id = "sample-more";
     more.label = "更多";
-    more.children.push_back(MenuNode{"gpt-acc-3", "小号", "Switch GPT acc-3", false, true, {}});
+    more.children.push_back(MenuNode{"sample-item-3", "选项三", "do-action-3", false, true, {}});
     root.children.push_back(more);
     frame.menus.push_back(root);
 
@@ -1707,25 +1891,25 @@ TEST(frame_roundtrip_preserves_menus) {
     CHECK(frame_decode(payload.data(), payload.size(), decoded));
     CHECK_EQ(decoded.menus.size(), static_cast<std::size_t>(1));
     Menu const& menu = decoded.menus[0];
-    CHECK_EQ(menu.id, std::string("gpt-accounts"));
-    CHECK_EQ(menu.label, std::string("切换 GPT 账号"));
+    CHECK_EQ(menu.id, std::string("sample-menu"));
+    CHECK_EQ(menu.label, std::string("示例菜单"));
     CHECK_EQ(menu.children.size(), static_cast<std::size_t>(3));
-    CHECK_EQ(menu.children[0].id, std::string("gpt-acc-1"));
-    CHECK_EQ(menu.children[0].command, std::string("Switch GPT acc-1"));
+    CHECK_EQ(menu.children[0].id, std::string("sample-item-1"));
+    CHECK_EQ(menu.children[0].command, std::string("do-action-1"));
     CHECK(menu.children[0].checked);
     CHECK(menu.children[0].enabled);
     CHECK(menu.children[0].keep_open);
-    CHECK_EQ(menu.children[1].label, std::string("备用号（额度用完）"));
+    CHECK_EQ(menu.children[1].label, std::string("选项二（不可用）"));
     CHECK(!menu.children[1].checked);
     CHECK(!menu.children[1].enabled);
     CHECK(!menu.children[1].keep_open);
-    CHECK_EQ(menu.children[1].command, std::string("Switch GPT acc-2"));
+    CHECK_EQ(menu.children[1].command, std::string("do-action-2"));
     // 分组：没有指令、没有 √，子项照旧带回。
     CHECK_EQ(menu.children[2].label, std::string("更多"));
     CHECK_EQ(menu.children[2].command, std::string());
     CHECK(!menu.children[2].keep_open);
     CHECK_EQ(menu.children[2].children.size(), static_cast<std::size_t>(1));
-    CHECK_EQ(menu.children[2].children[0].command, std::string("Switch GPT acc-3"));
+    CHECK_EQ(menu.children[2].children[0].command, std::string("do-action-3"));
     // 读数与菜单互不影响。
     CHECK_EQ(decoded.items.size(), static_cast<std::size_t>(2));
 }
@@ -3011,7 +3195,7 @@ TEST(http_post_accepts_2xx_and_sends_the_command_verbatim) {
 
     HttpLimits limits;
     limits.timeout_ms = 3000;
-    std::string const command = "{\"version\":1,\"command\":\"Switch GPT acc-7f3a\"}";
+    std::string const command = "{\"version\":1,\"command\":\"do-action-7\"}";
     HttpResult const result = http_post(server.url(L"/cmd-accept"), command, limits);
 
     CHECK(result.ok);
@@ -4053,18 +4237,16 @@ TEST(check_report_json_accept_path_is_strict_json) {
     CHECK_EQ(items->items.size(), static_cast<std::size_t>(1));
 }
 
-TEST(check_report_json_carries_the_producer_menu_tree) {
+TEST(check_report_json_ignores_legacy_menus) {
     std::string error;
     TempFile file;
+    // 旧数据源仍可能带 menus：检查器按未知字段忽略，报告里不再有 menus 字段。
     std::string const body =
         "{\"version\":1,\"items\":[{\"id\":\"a\",\"label\":\"A\",\"value\":\"V\"}],"
-        "\"menus\":[{\"id\":\"gpt\",\"label\":\"切换 GPT 账号\",\"children\":["
-        "{\"id\":\"acc-1\",\"label\":\"主号\",\"command\":\"Switch acc-1\",\"checked\":true,"
-        "\"keepOpen\":true},"
-        "{\"id\":\"more\",\"label\":\"更多\",\"children\":["
-        "{\"id\":\"acc-2\",\"label\":\"备用号\",\"command\":\"Switch acc-2\",\"enabled\":false,"
-        "\"keepOpen\":false}]}]}]}";
-    CHECK(file.write(body, "menus.json", error));
+        "\"menus\":[{\"id\":\"m\",\"label\":\"L\",\"children\":["
+        "{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\",\"checked\":true,"
+        "\"keepOpen\":true}]}]}";
+    CHECK(file.write(body, "legacy-menus.json", error));
 
     CheckRun run;
     CHECK(run.start({L"--file", file.path(), L"--report", L"json"}, CheckRun::Stdin::None, L"",
@@ -4076,34 +4258,11 @@ TEST(check_report_json_carries_the_producer_menu_tree) {
     deskfeed::JsonValue parsed;
     std::string parse_error;
     CHECK(deskfeed::json_parse(result.out, parsed, parse_error));
-    deskfeed::JsonValue const* menus = parsed.member("menus");
-    CHECK(menus != nullptr && menus->is_array());
-    if (menus != nullptr && menus->items.size() == 1) {
-        deskfeed::JsonValue const& root = menus->items[0];
-        deskfeed::JsonValue const* id = root.member("id");
-        CHECK(id != nullptr && id->is_string() && id->text == "gpt");
-        deskfeed::JsonValue const* children = root.member("children");
-        CHECK(children != nullptr && children->items.size() == 2);
-        if (children != nullptr && children->items.size() == 2) {
-            deskfeed::JsonValue const* checked = children->items[0].member("checked");
-            CHECK(checked != nullptr && checked->is_bool() && checked->boolean);
-            deskfeed::JsonValue const* command = children->items[0].member("command");
-            CHECK(command != nullptr && command->is_string() &&
-                  command->text == "Switch acc-1");
-            deskfeed::JsonValue const* keep_open = children->items[0].member("keepOpen");
-            CHECK(keep_open != nullptr && keep_open->is_bool() && keep_open->boolean);
-            deskfeed::JsonValue const* nested = children->items[1].member("children");
-            CHECK(nested != nullptr && nested->items.size() == 1);
-            if (nested != nullptr && nested->items.size() == 1) {
-                deskfeed::JsonValue const* enabled = nested->items[0].member("enabled");
-                CHECK(enabled != nullptr && enabled->is_bool() && !enabled->boolean);
-                deskfeed::JsonValue const* nested_keep_open =
-                    nested->items[0].member("keepOpen");
-                CHECK(nested_keep_open != nullptr && nested_keep_open->is_bool() &&
-                      !nested_keep_open->boolean);
-            }
-        }
-    }
+    deskfeed::JsonValue const* accept = parsed.member("accept");
+    CHECK(accept != nullptr && accept->is_bool() && accept->boolean);
+    CHECK(parsed.member("menus") == nullptr);
+    deskfeed::JsonValue const* items = parsed.member("items");
+    CHECK(items != nullptr && items->items.size() == 1);
 }
 
 TEST(check_report_json_reject_path_is_strict_json) {
@@ -4126,6 +4285,7 @@ TEST(check_report_json_reject_path_is_strict_json) {
     deskfeed::JsonValue const* kind = parsed.member("kind");
     CHECK(kind != nullptr && kind->is_string());
     CHECK_EQ(kind->text, std::string("version"));
+    CHECK(parsed.member("menus") == nullptr);
 }
 
 TEST(check_stdin_accepts_a_pipe) {

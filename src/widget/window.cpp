@@ -236,7 +236,7 @@ struct WidgetState {
     // 固定头部的条目数：建菜单时记下来，重建尾部时按它删（屏幕子菜单没建起来时也不出错）。
     int menu_head_items = 0;
 
-    // 生产端菜单：整份来自最新一帧（失败/过期期间也照样保留，见协议），每次弹出前按它重建
+    // 生产端菜单：整份来自主进程按独立菜单源合成的显示帧（断线时置灰；读数失败/过期不影响它），每次弹出前按它重建
     // 菜单项。窗口只画与转发，不解释节点含义、不判断点了有没有用。
     std::vector<Menu> menus;
     ProducerMenu producer_menu;
@@ -272,7 +272,7 @@ void on_tray_double_click_of(WidgetState& self);
 void show_on_request_of(WidgetState& self, wchar_t const* source);
 void create_context_menu_of(WidgetState& self);
 // 弹出前重建菜单尾部：分隔线 + 生产端菜单（没有菜单时连分隔线一起不出现）+ 分隔线 + 退出。
-// 每次弹出前重建，因为菜单随每一份被接纳的快照整份替换。
+// 每次弹出前重建，因为菜单随菜单源的全量更新整份替换，与读数快照无关。
 bool rebuild_context_menu_tail_of(WidgetState& self);
 // 一行能写进日志的菜单树（菜单是模态的，外面看不见；离线夹具靠它核对结构）。
 void append_menu_tree_text(std::vector<MenuNode> const& nodes, std::wstring& out);
@@ -584,7 +584,7 @@ void create_context_menu_of(WidgetState& self) {
     }
     // 菜单的固定头部（顺序固定，离线夹具按它核对文案）：刷新 / 显示·隐藏悬浮窗 / 置顶悬浮窗 /
     // 切换至详细·精简 / 任务栏组件 / 托盘屏幕。尾部（分隔线 + 生产端菜单 + 分隔线 + 退出）
-    // 每次弹出前由 rebuild_context_menu_tail_of 重建：生产端菜单随快照整份替换，托盘屏幕
+    // 每次弹出前由 rebuild_context_menu_tail_of 重建：生产端菜单随菜单源全量更新整份替换，托盘屏幕
     // 子菜单的条目也随拔插变化。
     // 勾只用来表示开关状态（置顶、任务栏组件、各托盘屏幕）；详细与隐藏那两项是动态文案，
     // 不表示状态。
@@ -645,7 +645,7 @@ bool rebuild_context_menu_tail_of(WidgetState& self) {
         }
     }
 
-    // 生产端菜单：多个根按快照顺序排列。没有菜单时连分隔线一起不出现。
+    // 生产端菜单：多个根按菜单源顺序排列。没有菜单时连分隔线一起不出现。
     if (!self.menus.empty()) {
         ::AppendMenuW(self.menu, MF_SEPARATOR, 0, nullptr);
     }
@@ -1477,7 +1477,7 @@ void show_context_menu_of(WidgetState& self) {
     }
     // 菜单是模态的：弹出前先把悬停提示收掉，免得它盖在菜单上。
     hide_hover_tip_of(self);
-    // 生产端菜单每次弹出前按最新一帧重建：菜单随快照整份替换，不在建窗时冻结。
+    // 生产端菜单每次弹出前按最新一帧重建：菜单随菜单源全量更新整份替换，不在建窗时冻结。
     if (!rebuild_context_menu_tail_of(self)) {
         return;
     }
@@ -2144,6 +2144,62 @@ void WidgetWindow::show_from_request() {
         return;
     }
     show_on_request_of(*impl_, L"another process");
+}
+
+void WidgetWindow::show_notification(std::wstring const& text) {
+    if (impl_ == nullptr) {
+        return;
+    }
+    WidgetState& self = *impl_;
+    if (self.hwnd == nullptr || !self.tray_added) {
+        return;  // 没有托盘图标（--headless/--hidden/登记失败）时只由主进程记录状态
+    }
+    std::wstring clean;
+    clean.reserve(text.size());
+    for (wchar_t const ch : text) {
+        if (ch == L'\r' || ch == L'\n' || ch == L'\t') {
+            clean.push_back(L' ');
+        } else if (ch >= 0x20 && ch != 0x7F) {
+            clean.push_back(ch);
+        }
+    }
+    std::size_t first = 0;
+    while (first < clean.size() && clean[first] == L' ') {
+        ++first;
+    }
+    std::size_t last = clean.size();
+    while (last > first && clean[last - 1] == L' ') {
+        --last;
+    }
+    clean = clean.substr(first, last - first);
+    if (clean.empty()) {
+        return;
+    }
+    constexpr std::size_t kMaxInfoChars = 255;
+    if (clean.size() > kMaxInfoChars) {
+        std::size_t cut = kMaxInfoChars;
+        if (cut > 0 && clean[cut - 1] >= 0xD800 && clean[cut - 1] <= 0xDBFF) {
+            --cut;  // 不要把代理对截成半个
+        }
+        clean.resize(cut);
+    }
+    NOTIFYICONDATAW data{};
+    data.cbSize = sizeof(data);
+    data.hWnd = self.hwnd;
+    data.uID = kTrayIconId;
+    data.uFlags = NIF_INFO;
+    data.dwInfoFlags = NIIF_WARNING;
+    data.uTimeout = 5000;
+    std::wstring const title = kWindowTitle;
+    std::size_t const title_length = std::min(title.size(), std::size(data.szInfoTitle) - 1);
+    std::copy_n(title.c_str(), title_length, data.szInfoTitle);
+    data.szInfoTitle[title_length] = L'\0';
+    std::size_t const info_length = std::min(clean.size(), std::size(data.szInfo) - 1);
+    std::copy_n(clean.c_str(), info_length, data.szInfo);
+    data.szInfo[info_length] = L'\0';
+    if (!::Shell_NotifyIconW(NIM_MODIFY, &data)) {
+        log_format(L"widget: cannot show the notification balloon (%s)", last_error_text().c_str());
+    }
 }
 
 void WidgetWindow::destroy() {

@@ -99,3 +99,15 @@ revision，所以单独比较“已发布的配置”是否变化；变化时即
 `std::string` 拼接与 `what()`、`queue->push`、入队失败时的日志都在内层，任何一种抛出都不会
 再跨出线程边界。最外层 catch 只做两件不分配、不记日志的事：置“结果没能入队”标志、投递一条
 不带指针的唤醒消息。
+
+## 菜单源（独立 SSE 与指令回执）
+
+菜单来自独立、可选的菜单源（`[menu] url` / `--menu-url`），与读数健康彼此独立：
+
+- `menu_url_` 为空时不联网；连接线程（`menu_worker_entry`）阻塞在 `http_sse`，把每条完整 data JSON 交 `menu_event_validate` 后经有界队列与不带指针的唤醒消息送回主线程；断线/坏事件按 200 ms→5 s 退避重连。
+- 状态都在主线程：`menu_state_`（disabled/connecting/connected/disconnected）、`menu_epoch_`、`menu_stream_id_`、`menu_revision_`（新连接首包重置，同连接重复/旧 revision 丢弃，epoch/streamId 变化触发重新同步）。
+- 点击只从当前树解析 `(menu,item)`：必须连接中、所在分组链与叶子均 `enabled`、非 pending；忽略调用方带来的 command 文本，过期/越权/分组/置灰/断线点击直接拒绝。
+- 每个 pending 有超时（POST 预算 5 s，202 后等结果 30 s）；POST 只认 202，结果只认当前连接的 `requestId`；失败/未知只通过托盘气泡给通用反馈（无托盘时仅保留状态并记日志），不篡改菜单、不乐观翻勾。
+- 显示合成：`current_effective_menus()` 在断线时把所有节点置灰、pending 叶子禁用；菜单变化有自己的 `menu_view_serial_`，与读数 `health_.revision()` 分开触发显示帧重发。
+- `--inspect` 只暴露脱敏 `menuUrl`、`menuConfigured`、`menuGeneration`、`menuConnection`、`menuRevision`、`menuPendingCount`、`menuFeedback`（仅 status 或 null）与 `menuRootCount`；不暴露 streamId、菜单内容、command 或原始消息。
+- 测试专用入口：`deskfeed.exe --menu-click <menu-id> <item-id> --scope <S> --headless` 只转发 `ControlOp::MenuCommand`（不启动实例），主进程仍按当前树校验；退出码 0 已接受、2 用法错误、5 无实例/IPC、6 被拒绝。

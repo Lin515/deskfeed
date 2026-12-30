@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -48,9 +50,12 @@ constexpr UINT kMsgQuit = WM_APP + 3;
 // 在那里做网络或磁盘工作会把别人的 UI 线程按 3 秒的预算挂住。
 constexpr UINT kMsgRefreshRequested = WM_APP + 4;
 constexpr UINT kMsgShowRequested = WM_APP + 5;
-// 指令回传的 POST 线程结束：唤醒消息同样**不带指针**，结果在下面的结果槽里。
-constexpr UINT kMsgCommandDone = WM_APP + 6;
-// 任务栏菜单点中了一个生产端叶子：控制通道只把三样东西排进队列，主循环再取出来发。
+// 菜单连接线程有事件（菜单、结果、连接状态）：唤醒消息同样**不带指针**，事件在下面的队列里。
+constexpr UINT kMsgMenuEvent = WM_APP + 6;
+// 菜单指令 POST 线程结束：唤醒消息同样**不带指针**，结果在下面的队列里。
+constexpr UINT kMsgMenuPostDone = WM_APP + 11;
+// 任务栏/悬浮窗菜单点中了一个生产端叶子：控制通道与窗口回调只把（菜单根 id、节点 id）
+// 排进队列，主循环再按当前菜单树解析并提交。
 constexpr UINT kMsgMenuCommand = WM_APP + 7;
 // 心跳：主循环在嵌套模态循环（右键菜单的 TrackPopupMenu）期间跑不到，靠这个定时器把状态机
 // 继续推下去。1 s 只是“模态期间”的兜底粒度；没有模态时主循环自己按精确的到期时刻醒来，
@@ -58,16 +63,16 @@ constexpr UINT kMsgMenuCommand = WM_APP + 7;
 constexpr UINT kHeartbeatMs = 1000;
 constexpr unsigned kControlSendTimeoutMs = 3000;
 constexpr unsigned kShutdownJoinMs = 2000;
-// 指令回传（docs/http.md 的「指令回传」）：整次 POST 的墙钟预算 5 秒。
-constexpr long long kCommandTimeoutMs = 5000;
-// 点中之后的短窗口补取（docs/adr 里那条「不做本地乐观翻转」）：最多 3 次，每次间隔 1200 ms。
-// 只比 `menus` 的**结构**，变了就停——消费端仍然不知道哪一项是状态量。
-constexpr int kCommandRefetchAttempts = 3;
-constexpr long long kCommandRefetchDelayMs = 1200;
-// 任务栏控制通道的菜单点击初始交接队列上限：满了丢最旧的一条并显式记日志（不合并不同点击）。
-constexpr std::size_t kMaxPendingMenuCommands = 8;
-// 指令回传一次只发一条；在飞之外最多再交接这么多条不同的用户点击，满了丢最旧并记日志。
-constexpr std::size_t kMaxPendingCommands = 8;
+// 菜单源的连接、重连与指令回传。菜单与读数健康无关：断开时菜单保留并置灰，换源/清空才清空。
+constexpr long long kMenuReconnectMinMs = 200;
+constexpr long long kMenuReconnectMaxMs = 5000;
+constexpr long long kMenuPostTimeoutMs = 5000;    // 提交一条指令的整次墙钟预算
+constexpr long long kMenuResultTimeoutMs = 30000;  // 收到 202 之后等 command.result 的上限（生产端操作可能较慢）
+constexpr std::size_t kMaxMenuPending = 32;       // 同时在等的指令上限（每项独立，不会堵别的项）
+constexpr std::size_t kMaxMenuEvents = 64;        // 连接线程 → 主进程的事件队列上限
+constexpr std::size_t kMaxMenuPostOutcomes = 64;  // POST 线程 → 主进程的完成队列上限
+// 菜单点击的初始交接队列上限：满了丢最旧的一条并显式记日志（不合并不同点击）。
+constexpr std::size_t kMaxPendingMenuClicks = 8;
 // 悬浮窗自己的窗口类名基础部分（与隔离实例的 scope 一起由 scoped_name 展开，见
 // platform/paths.h）。控制窗口用 DeskFeedControl，这里的窗口只有主进程自己用。
 constexpr wchar_t kWidgetWindowClassBase[] = L"DeskFeedWidget";
@@ -428,31 +433,248 @@ FailureKind failure_from_validation(ValidationKind kind) {
     }
 }
 
-// ---------- 指令回传（POST）----------
+// ---------- 菜单源（独立 SSE 连接与指令回传）----------
 //
-// 一次回传的结果只有一个槽、一条唤醒消息：与取数一样，唤醒消息**不带指针**（主进程线程上
-// 可能有嵌套模态循环，带指针的投递会被 DefWindowProc 静默吞掉）。槽由主进程与线程各持一份
-// shared_ptr，所以主进程收尾时即使线程还没 return，槽也活着。
+// 菜单源独立于读数：GET SSE 收完整菜单与执行结果，POST JSON 提交点击指令；两者都打到同一份
+// 菜单地址且不跟随重定向。连接线程只做网络与逐条校验，把事件推进有界队列并投递不带指针的
+// 唤醒消息；状态机、pending 与显示帧合成全部留在主进程线程上。
 
-struct CommandSlot {
+struct MenuWorkerControl {
     std::mutex mutex;
-    bool done = false;
+    std::condition_variable cv;
+    bool stop = false;
+    bool resync = false;
+    std::atomic<bool> abort{false};
+
+    void request_resync() {
+        {
+            std::lock_guard<std::mutex> guard(mutex);
+            if (stop) {
+                return;
+            }
+            resync = true;
+        }
+        abort.store(true);
+        cv.notify_all();
+    }
+    void request_stop() {
+        {
+            std::lock_guard<std::mutex> guard(mutex);
+            stop = true;
+            resync = true;
+        }
+        abort.store(true);
+        cv.notify_all();
+    }
+    bool begin_attempt() {
+        std::lock_guard<std::mutex> guard(mutex);
+        if (stop) {
+            return false;
+        }
+        resync = false;
+        abort.store(false);
+        return true;
+    }
+    bool stopped() {
+        std::lock_guard<std::mutex> guard(mutex);
+        return stop;
+    }
+    bool end_attempt() {
+        std::lock_guard<std::mutex> guard(mutex);
+        bool const wanted = resync;
+        resync = false;
+        return wanted;
+    }
+    bool wait_backoff_ms(long long ms, bool& wake_resync) {
+        std::unique_lock<std::mutex> lock(mutex);
+        cv.wait_for(lock, std::chrono::milliseconds(ms), [this] { return stop || resync; });
+        wake_resync = resync;
+        resync = false;
+        return !stop;
+    }
+};
+
+struct MenuIncoming {
+    enum class Kind { Connecting, Snapshot, Result, Disconnected };
+    Kind kind = Kind::Connecting;
+    std::uint64_t generation = 0;
+    MenuEvent event;
+    std::string detail;
+};
+
+// 连接/POST 线程 → 主进程的有界队列：一条不带指针的唤醒消息 + 共享所有权的队列，
+// 所以嵌套模态循环吞掉唤醒消息也不会丢指针或丢结果；主进程停止接受后队列由线程自己持有。
+template <typename T>
+class BoundedQueue {
+public:
+    static std::shared_ptr<BoundedQueue<T>> create(std::size_t capacity) {
+        return std::shared_ptr<BoundedQueue<T>>(new BoundedQueue<T>(capacity));
+    }
+    ~BoundedQueue() = default;
+    BoundedQueue(BoundedQueue const&) = delete;
+    BoundedQueue& operator=(BoundedQueue const&) = delete;
+
+    void stop_accepting() {
+        std::lock_guard<std::mutex> guard(mutex_);
+        accepting_ = false;
+        items_.clear();
+    }
+    bool push(std::unique_ptr<T> item) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (!accepting_ || items_.size() >= capacity_) {
+            return false;
+        }
+        items_.push_back(std::move(item));
+        return true;
+    }
+    std::unique_ptr<T> pop() {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (items_.empty()) {
+            return nullptr;
+        }
+        std::unique_ptr<T> item = std::move(items_.front());
+        items_.erase(items_.begin());
+        return item;
+    }
+
+private:
+    explicit BoundedQueue(std::size_t capacity) : capacity_(capacity) {
+        items_.reserve(capacity);
+    }
+    std::mutex mutex_;
+    bool accepting_ = true;
+    std::size_t capacity_ = 0;
+    std::vector<std::unique_ptr<T>> items_;
+};
+
+using MenuEventQueue = BoundedQueue<MenuIncoming>;
+struct MenuWorkerContext {
+    std::uint64_t generation = 0;
+    std::wstring url;
+    HWND notify = nullptr;
+    std::shared_ptr<MenuEventQueue> queue;
+    std::shared_ptr<MenuWorkerControl> control;
+};
+
+DWORD WINAPI menu_worker_entry(void* parameter) {
+    std::unique_ptr<MenuWorkerContext> context(static_cast<MenuWorkerContext*>(parameter));
+    if (!context || !context->control || !context->queue) {
+        return 0;
+    }
+    auto push_incoming = [&context](MenuIncoming::Kind kind, MenuEvent event,
+                                    std::string detail) -> bool {
+        auto item = std::make_unique<MenuIncoming>();
+        item->kind = kind;
+        item->generation = context->generation;
+        item->event = std::move(event);
+        item->detail = std::move(detail);
+        if (!context->queue->push(std::move(item))) {
+            return false;
+        }
+        if (context->notify != nullptr) {
+            ::PostMessageW(context->notify, kMsgMenuEvent, 0, 0);  // 只叫醒，不带指针
+        }
+        return true;
+    };
+    try {
+        long long backoff = kMenuReconnectMinMs;
+        for (;;) {
+            if (!context->control->begin_attempt()) {
+                break;
+            }
+            push_incoming(MenuIncoming::Kind::Connecting, MenuEvent{}, std::string());
+            bool protocol_error = false;
+            std::string protocol_detail;
+            auto on_data = [&](std::string_view data) -> bool {
+                if (context->control->stopped()) {
+                    return false;
+                }
+                MenuEvent event;
+                ValidationResult const validation = menu_event_validate(data, event);
+                if (!validation.ok) {
+                    protocol_error = true;
+                    protocol_detail = std::string("菜单事件不合法：") +
+                                      validation_kind_name(validation.kind);
+                    return false;
+                }
+                MenuIncoming::Kind const kind = event.type == "menu.snapshot"
+                                                    ? MenuIncoming::Kind::Snapshot
+                                                    : MenuIncoming::Kind::Result;
+                if (!push_incoming(kind, std::move(event), std::string())) {
+                    protocol_error = true;
+                    protocol_detail = "菜单事件没能交回主进程";
+                    return false;
+                }
+                return true;
+            };
+            HttpResult result;
+            try {
+                result = http_sse(context->url, on_data, &context->control->abort);
+            } catch (std::exception const& error) {
+                result = HttpResult{};
+                result.failure = HttpFailure::Internal;
+                result.error = std::string("菜单连接线程内异常：") + error.what();
+            } catch (...) {
+                result = HttpResult{};
+                result.failure = HttpFailure::Internal;
+                result.error = "菜单连接线程内未知异常";
+            }
+            if (context->control->stopped()) {
+                break;
+            }
+            bool const was_resync = context->control->end_attempt();
+            std::string detail;
+            if (protocol_error) {
+                detail = protocol_detail;
+            } else if (!result.ok) {
+                detail = result.error.empty() ? http_failure_name(result.failure) : result.error;
+            } else {
+                detail = "菜单连接已结束";
+            }
+            push_incoming(MenuIncoming::Kind::Disconnected, MenuEvent{}, detail);
+            if (was_resync) {
+                backoff = kMenuReconnectMinMs;
+                continue;
+            }
+            bool wake_resync = false;
+            bool const keep_going = context->control->wait_backoff_ms(backoff, wake_resync);
+            if (!keep_going) {
+                break;
+            }
+            if (wake_resync) {
+                backoff = kMenuReconnectMinMs;
+                continue;
+            }
+            backoff = std::min(backoff * 2, kMenuReconnectMaxMs);
+        }
+    } catch (...) {
+    }
+    return 0;
+}
+
+struct MenuPostOutcome {
+    std::uint64_t generation = 0;
+    std::string request_id;
+    std::string stream_id;
     HttpResult result;
 };
 
-struct CommandSendContext {
+using MenuPostQueue = BoundedQueue<MenuPostOutcome>;
+struct MenuPostContext {
+    std::uint64_t generation = 0;
     std::wstring url;
     std::string body;
+    std::string request_id;
+    std::string stream_id;
     HttpLimits limits;
     std::shared_ptr<std::atomic<bool>> abort;
-    std::shared_ptr<CommandSlot> slot;
+    std::shared_ptr<MenuPostQueue> queue;
     HWND notify = nullptr;
 };
 
-// 指令回传线程：整段压在一条最外层边界里（异常跨出线程就是 std::terminate）。
-DWORD WINAPI command_thread_entry(void* parameter) {
-    std::unique_ptr<CommandSendContext> context(static_cast<CommandSendContext*>(parameter));
-    if (!context || !context->slot) {
+DWORD WINAPI menu_post_thread_entry(void* parameter) {
+    std::unique_ptr<MenuPostContext> context(static_cast<MenuPostContext*>(parameter));
+    if (!context || !context->queue) {
         return 0;
     }
     HttpResult result;
@@ -461,56 +683,22 @@ DWORD WINAPI command_thread_entry(void* parameter) {
     } catch (...) {
         result = HttpResult{};
         result.failure = HttpFailure::Internal;
-        result.error = "指令回传线程内部异常";
+        result.error = "菜单指令线程内部异常";
     }
-    {
-        std::lock_guard<std::mutex> guard(context->slot->mutex);
-        context->slot->result = std::move(result);
-        context->slot->done = true;
-    }
+    auto outcome = std::make_unique<MenuPostOutcome>();
+    outcome->generation = context->generation;
+    outcome->request_id = context->request_id;
+    outcome->stream_id = context->stream_id;
+    outcome->result = std::move(result);
+    context->queue->push(std::move(outcome));
     if (context->notify != nullptr) {
-        ::PostMessageW(context->notify, kMsgCommandDone, 0, 0);  // 只叫醒，不带指针
+        ::PostMessageW(context->notify, kMsgMenuPostDone, 0, 0);  // 只叫醒，不带指针
     }
     return 0;
 }
 
-// 菜单“结构”比较：只看 id、父子层级与叶子上的 keepOpen。label / checked / enabled / command
-// 一概不比——消费端不知道哪一项是状态量，补取窗口只需要知道“生产端已经换过菜单了没有”，
-// 但 keepOpen 会改变点击后的菜单行为，属于需要让补取窗口停下来的结构变化。
-bool menu_nodes_structurally_equal(MenuNode const& left, MenuNode const& right) {
-    if (left.id != right.id || left.keep_open != right.keep_open ||
-        left.children.size() != right.children.size()) {
-        return false;
-    }
-    for (std::size_t index = 0; index < left.children.size(); ++index) {
-        if (!menu_nodes_structurally_equal(left.children[index], right.children[index])) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool menus_structurally_equal(std::vector<Menu> const& left, std::vector<Menu> const& right) {
-    if (left.size() != right.size()) {
-        return false;
-    }
-    for (std::size_t index = 0; index < left.size(); ++index) {
-        if (left[index].id != right[index].id ||
-            left[index].children.size() != right[index].children.size()) {
-            return false;
-        }
-        for (std::size_t child = 0; child < left[index].children.size(); ++child) {
-            if (!menu_nodes_structurally_equal(left[index].children[child],
-                                              right[index].children[child])) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-// 指令回传的请求体（docs/protocol.md 的「指令回传」）：
-//   {"version":1,"menu":"<菜单根 id>","item":"<被点节点 id>","command":"<原文>"}
+// 指令回传的请求体：
+//   {"version":1,"streamId":"...","requestId":"...","menu":"...","item":"...","command":"..."}
 // 消费端不加工 command，只做 JSON 字符串转义——这一层不做任何遮蔽或过滤。
 std::string json_quoted(std::string const& text) {
     std::string out;
@@ -541,9 +729,14 @@ std::string json_quoted(std::string const& text) {
     return out;
 }
 
-std::string command_body(std::string const& menu_id, std::string const& item_id,
-                         std::string const& command) {
-    std::string body = "{\"version\":1,\"menu\":";
+std::string menu_command_body(std::string const& stream_id, std::string const& request_id,
+                              std::string const& menu_id, std::string const& item_id,
+                              std::string const& command) {
+    std::string body = "{\"version\":1,\"streamId\":";
+    body += json_quoted(stream_id);
+    body += ",\"requestId\":";
+    body += json_quoted(request_id);
+    body += ",\"menu\":";
     body += json_quoted(menu_id);
     body += ",\"item\":";
     body += json_quoted(item_id);
@@ -551,6 +744,101 @@ std::string command_body(std::string const& menu_id, std::string const& item_id,
     body += json_quoted(command);
     body += "}";
     return body;
+}
+
+struct MenuPendingKey {
+    std::string menu_id;
+    std::string item_id;
+};
+
+MenuNode const* find_menu_leaf_in_nodes(std::vector<MenuNode> const& nodes,
+                                        std::string const& item_id, bool ancestors_enabled) {
+    for (MenuNode const& node : nodes) {
+        bool const reachable = ancestors_enabled && node.enabled;
+        if (node.id == item_id) {
+            return reachable && node.children.empty() && !node.command.empty() ? &node : nullptr;
+        }
+        if (!node.children.empty()) {
+            if (MenuNode const* found =
+                    find_menu_leaf_in_nodes(node.children, item_id, reachable)) {
+                return found;
+            }
+        }
+    }
+    return nullptr;
+}
+
+MenuNode const* find_menu_leaf(std::vector<Menu> const& menus, std::string const& menu_id,
+                               std::string const& item_id) {
+    for (Menu const& menu : menus) {
+        if (menu.id == menu_id) {
+            return find_menu_leaf_in_nodes(menu.children, item_id, true);
+        }
+    }
+    return nullptr;
+}
+
+
+bool menu_key_pending(std::vector<MenuPendingKey> const& pending, std::string const& menu_id,
+                      std::string const& item_id) {
+    for (MenuPendingKey const& key : pending) {
+        if (key.menu_id == menu_id && key.item_id == item_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void apply_menu_node_state(std::vector<MenuNode>& nodes, std::string const& root_id,
+                           bool connected, std::vector<MenuPendingKey> const& pending) {
+    for (MenuNode& node : nodes) {
+        if (!connected) {
+            node.enabled = false;
+        } else if (node.children.empty() && menu_key_pending(pending, root_id, node.id)) {
+            node.enabled = false;
+        }
+        apply_menu_node_state(node.children, root_id, connected, pending);
+    }
+}
+
+std::vector<Menu> effective_menus(std::vector<Menu> const& raw, bool connected,
+                                  std::vector<MenuPendingKey> const& pending) {
+    std::vector<Menu> menus = raw;
+    for (Menu& menu : menus) {
+        apply_menu_node_state(menu.children, menu.id, connected, pending);
+    }
+    return menus;
+}
+
+std::string utf8_prefix(std::string const& text, std::size_t max_bytes) {
+    if (text.size() <= max_bytes) {
+        return text;
+    }
+    std::size_t cut = max_bytes;
+    while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) {
+        --cut;
+    }
+    return text.substr(0, cut);
+}
+
+std::wstring menu_feedback_text(std::string const& status, std::string const& message) {
+    std::wstring text;
+    if (status == "rejected") {
+        text = L"操作被拒绝";
+    } else if (status == "conflict") {
+        text = L"操作冲突";
+    } else if (status == "failed") {
+        text = L"操作失败";
+    } else if (status == "unknown") {
+        text = L"操作结果未知";
+    } else {
+        text = L"操作未完成";
+    }
+    if (!message.empty()) {
+        text += L"：";
+        text += wide_from_utf8(utf8_prefix(message, 200));
+    }
+    return text;
 }
 
 // View → Frame 的映射只有一份，在 display/frame.h（离线量具与主进程共用同一份实现，
@@ -635,26 +923,38 @@ private:
     // 实现里绝不销毁窗口、绝不重入 apply / show_from_request，也绝不让 SettingsFile 失效。
     void on_widget_refresh();
     void on_widget_quit();
-    // 悬浮窗/托盘菜单里点中一棵生产端菜单的叶子：原样把指令送回去（组装请求体后交给
-    // submit_command）。窗口不解释语义，主进程也不改写 command。
+    // 悬浮窗/托盘菜单里点中一棵生产端菜单的叶子：只把（菜单根 id、节点 id）交给主进程，
+    // 主进程按当前菜单树校验并解析 command，窗口不解释语义、也不改写指令文本。
     void on_widget_menu_command(std::wstring const& menu_id, std::wstring const& node_id,
                                 std::wstring const& command);
     // 菜单「打开日志」：用系统默认程序打开当前实例的日志；文件不在时打开它所在目录。
     // 路径只有主进程知道（隔离实例的目录不同），窗口不碰磁盘。
     void on_widget_open_log();
-    // 生产端菜单被点中：指令原样 POST 回同一份地址（悬浮窗/托盘菜单与任务栏请求都汇到
-    // 这里）。不解释语义、不加工文本、日志里也不遮蔽。同时最多一条在飞；连点进入有界
-    // 初始交接队列、按顺序逐条发，满了丢最旧并记日志；失败不重试。
-    void drop_pending_commands(wchar_t const* reason);
-    void drop_pending_menu_commands(wchar_t const* reason);
-    void submit_command(std::string const& command);
-    void start_command_send();
-    void on_command_done();
-    // 点中之后的短窗口补取：到点且没有取数在跑时补一次；菜单结构一变就停。
-    void pump_command_refetch(long long now);
-    void schedule_command_refetch(long long now);
-    // 一次补取结束后的结算：结构变了就停，没变就再排一次（最多 kCommandRefetchAttempts 次）。
-    void settle_command_refetch(std::uint64_t job_id, long long now);
+    // 菜单源（独立 SSE 连接与指令回传）。菜单不依赖读数健康：断开保留并置灰，换源/清空才清空。
+    void start_menu_source(std::wstring const& url);
+    void stop_menu_worker();
+    void reap_menu_threads();
+    void drain_menu_events();
+    void on_menu_incoming(std::unique_ptr<MenuIncoming> incoming);
+    void drain_menu_post_outcomes();
+    void handle_menu_snapshot(MenuEvent const& event);
+    void handle_menu_result(MenuEvent const& event);
+    void handle_menu_disconnected(std::string const& detail);
+    void pump_menu_pending(long long now);
+    void request_menu_resync();
+    void abort_menu_posts();
+    void clear_menu_state_for_source_change();
+    bool menu_click_allowed(std::string const& menu_id, std::string const& item_id,
+                            MenuNode const** node, wchar_t const** reason) const;
+    void enqueue_menu_click(std::string const& menu_id, std::string const& item_id);
+    void process_pending_menu_clicks();
+    void process_menu_click(std::string const& menu_id, std::string const& item_id);
+    void drop_pending_menu_clicks(wchar_t const* reason);
+    void set_menu_feedback(std::string const& status, std::string const& message);
+    void clear_menu_feedback();
+    std::vector<Menu> current_effective_menus() const;
+    std::vector<MenuPendingKey> current_pending_keys() const;
+    void touch_menu_view();
     bool on_widget_set_taskbar_component(bool enabled);
     // 悬浮窗「托盘屏幕」子菜单：只读枚举/读配置，以及一次落盘的勾选切换。两项都复用负载
     // 那条统一的屏幕标识（platform/screens.h），不另造一套命名。
@@ -720,28 +1020,55 @@ private:
     std::uint64_t active_job_id_ = 0;
     long long fetch_deadline_ms_ = 0;
 
-    // 指令回传（POST）与它之后的短窗口补取。
-    struct CommandSend {
+    // 菜单源（独立于读数）。
+    enum class MenuConnectionState { Disabled, Connecting, Connected, Disconnected };
+    struct MenuPending {
+        std::string menu_id;
+        std::string item_id;
+        std::string request_id;
+        bool acked = false;
+        long long deadline_ms = 0;
+        std::shared_ptr<std::atomic<bool>> abort;
+    };
+    struct MenuPostJob {
         HANDLE thread = nullptr;
         std::shared_ptr<std::atomic<bool>> abort;
-        std::shared_ptr<CommandSlot> slot;
-        std::uint64_t source_generation = 0;
+        std::uint64_t generation = 0;
+        std::string request_id;
     };
-    std::vector<CommandSend> command_sends_;
-    // 指令回传的初始交接队列：按点击顺序保存独立点击，一次只发一条；失败不重试、不放回队列。
-    // 满了丢最旧的一条并显式记日志。
-    std::deque<std::string> pending_commands_;
-    bool command_send_active_ = false;
-    int command_refetch_left_ = 0;
-    long long command_refetch_due_ms_ = 0;
-    // 只有我们自己发起的那次补取才消费一次计数（定时取数完成不参与），否则窗口会被
-    // 正常轮询提前用完。
-    std::uint64_t command_refetch_job_ = 0;
-    std::vector<Menu> command_refetch_baseline_;
-    // 任务栏菜单点中的生产端叶子：控制通道只入队（窗口过程不做网络/等待），主循环再发。
-    std::mutex pending_menu_commands_mutex_;
-    std::vector<std::vector<std::string>> pending_menu_commands_;
-
+    struct MenuClick {
+        std::string menu_id;
+        std::string item_id;
+    };
+    struct MenuFeedback {
+        bool present = false;
+        std::string status;
+        std::string message;
+    };
+    std::wstring menu_url_;
+    std::uint64_t menu_generation_ = 0;
+    MenuConnectionState menu_state_ = MenuConnectionState::Disabled;
+    bool menu_conn_has_snapshot_ = false;
+    std::string menu_epoch_;
+    std::string menu_stream_id_;
+    bool menu_has_revision_ = false;
+    long long menu_revision_ = 0;
+    std::vector<Menu> menu_menus_;
+    std::vector<MenuPending> menu_pending_;
+    MenuFeedback menu_feedback_;
+    HANDLE menu_thread_ = nullptr;
+    std::shared_ptr<MenuWorkerControl> menu_control_;
+    std::vector<HANDLE> retired_menu_threads_;
+    std::shared_ptr<MenuEventQueue> menu_events_ = MenuEventQueue::create(kMaxMenuEvents);
+    std::shared_ptr<MenuPostQueue> menu_post_outcomes_ =
+        MenuPostQueue::create(kMaxMenuPostOutcomes);
+    std::vector<MenuPostJob> menu_post_jobs_;
+    std::mutex pending_menu_clicks_mutex_;
+    std::vector<MenuClick> pending_menu_clicks_;
+    std::uint64_t next_menu_request_serial_ = 1;
+    std::uint64_t menu_view_serial_ = 0;
+    std::uint64_t published_menu_serial_ = 0;
+    std::uint64_t widget_menu_serial_ = 0;
     std::uint64_t source_generation_ = 0;
     std::uint64_t binding_generation_ = 0;
     // 绑定代次的分配计数器：**从不复用**。prepare 会立刻启动等待者，所以一次最终没有提交的
@@ -834,19 +1161,32 @@ Master::~Master() {
         }
     }
     jobs_.clear();
-    // 指令回传线程同样要收：POST 也有整次预算与取消，等待上限只是兜底。
-    for (CommandSend& send : command_sends_) {
-        if (send.thread != nullptr) {
-            if (send.abort) {
-                send.abort->store(true);
-            }
-            ::WaitForSingleObject(send.thread, kShutdownJoinMs);
-            ::CloseHandle(send.thread);
-            send.thread = nullptr;
+    // 菜单连接线程与菜单指令线程同样要收：先取消，再有界等待；超时只记日志，不阻塞退出。
+    stop_menu_worker();
+    for (HANDLE& handle : retired_menu_threads_) {
+        if (handle != nullptr) {
+            ::WaitForSingleObject(handle, kShutdownJoinMs);
+            ::CloseHandle(handle);
+            handle = nullptr;
         }
     }
-    command_sends_.clear();
-    pending_commands_.clear();
+    retired_menu_threads_.clear();
+    abort_menu_posts();
+    for (MenuPostJob& job : menu_post_jobs_) {
+        if (job.thread != nullptr) {
+            ::WaitForSingleObject(job.thread, kShutdownJoinMs);
+            ::CloseHandle(job.thread);
+            job.thread = nullptr;
+        }
+    }
+    menu_post_jobs_.clear();
+    menu_pending_.clear();
+    if (menu_events_) {
+        menu_events_->stop_accepting();
+    }
+    if (menu_post_outcomes_) {
+        menu_post_outcomes_->stop_accepting();
+    }
     outcomes_->stop_accepting();  // 停止接受新结果；队列本身由 shared_ptr 活到最后一个线程结束
     outcomes_.reset();
 }
@@ -1046,14 +1386,22 @@ void Master::publish_display_outputs(bool force) {
     }
     bool const screens_due = screens.configured != published_screens_configured_ ||
                              screen_bytes != published_screens_;
+    // 菜单树有自己的合成代次：菜单更新/置灰/pending 变化必须独立于读数 revision 触发重发。
+    std::uint64_t const menu_serial = menu_view_serial_;
     bool const mailbox_due =
-        frame_producer_.created() && (force || revision != published_revision_ || screens_due);
-    bool const widget_due = widget_created_ && (force || revision != widget_revision_);
+        frame_producer_.created() && (force || revision != published_revision_ ||
+                                      menu_serial != published_menu_serial_ || screens_due);
+    bool const widget_due = widget_created_ &&
+                            (force || revision != widget_revision_ ||
+                             menu_serial != widget_menu_serial_);
     if (!mailbox_due && !widget_due) {
         return;  // 模型与屏幕配置都没变：不往跨进程 seqlock 里白写一帧，也不白刷一次窗口
     }
     // 两个显示面吃**同一份** Frame：各算一遍是显示分叉的源头，也是“一面正常、一面失效”的来源。
-    Frame frame = frame_from_view(health_.view());
+    // 菜单由主进程按菜单源当前状态合成：断线整棵置灰、pending 叶子禁用；读数失败/过期时菜单照旧保留。
+    View display_view = health_.view();
+    display_view.menus = current_effective_menus();
+    Frame frame = frame_from_view(display_view);
     frame.screens_configured = screens.configured;
     frame.screens = screen_bytes;
     if (mailbox_due) {
@@ -1061,6 +1409,7 @@ void Master::publish_display_outputs(bool force) {
             published_revision_ = revision;
             published_screens_configured_ = frame.screens_configured;
             published_screens_ = frame.screens;
+            published_menu_serial_ = menu_serial;
         } else {
             // 失败**不推进**代次：下一轮还会重发，不会把一次失败的发布当成已经发出去了。
             log_line(L"display: 发布显示帧失败（不影响取数）");
@@ -1069,188 +1418,478 @@ void Master::publish_display_outputs(bool force) {
     if (widget_due) {
         widget_.apply(frame);
         widget_revision_ = revision;
+        widget_menu_serial_ = menu_serial;
     }
 }
 
-// ---------- 指令回传：把点中的菜单项送回去 ----------
+// ---------- 菜单源：连接状态、点击校验、pending 与回执 ----------
 //
-// 指令是**用户意图**，不是必须送达的状态（docs/http.md 的「指令回传」）：不同点击进入有界
-// 初始交接队列按序逐条发；失败不重试、不回队，只记本机日志，也不把读数或菜单改成错误态。
-// 成功之后才进入短窗口补取。
+// 菜单与读数彼此独立：菜单源地址为空时不联网；连接断开时保留菜单树但全部置灰；换源/清空才
+// 清空菜单、取消 pending 并换代。点击只按当前菜单树解析，不信任调用方带来的 command 文本，
+// 过期、置灰、分组、待处理或断线时的点击一律拒绝；按下后不乐观翻勾。
 
-void Master::drop_pending_commands(wchar_t const* reason) {
-    if (pending_commands_.empty()) {
-        return;
+void Master::touch_menu_view() { ++menu_view_serial_; }
+
+std::vector<MenuPendingKey> Master::current_pending_keys() const {
+    std::vector<MenuPendingKey> keys;
+    keys.reserve(menu_pending_.size());
+    for (MenuPending const& pending : menu_pending_) {
+        keys.push_back(MenuPendingKey{pending.menu_id, pending.item_id});
     }
-    std::size_t const dropped = pending_commands_.size();
-    pending_commands_.clear();
-    log_format(L"command: %s；丢弃 %zu 条待发指令", reason, dropped);
+    return keys;
 }
 
-void Master::drop_pending_menu_commands(wchar_t const* reason) {
-    std::vector<std::vector<std::string>> dropped;
+std::vector<Menu> Master::current_effective_menus() const {
+    bool const connected = menu_state_ == MenuConnectionState::Connected && menu_conn_has_snapshot_;
+    return effective_menus(menu_menus_, connected, current_pending_keys());
+}
+
+void Master::set_menu_feedback(std::string const& status, std::string const& message) {
+    menu_feedback_.present = true;
+    menu_feedback_.status = status;
+    menu_feedback_.message = message;
+    std::wstring const text = menu_feedback_text(status, message);
+    log_format(L"menu: %s", text.c_str());
+    if (widget_created_) {
+        widget_.show_notification(text);
+    }
+}
+
+void Master::clear_menu_feedback() {
+    menu_feedback_ = MenuFeedback{};
+}
+
+void Master::drop_pending_menu_clicks(wchar_t const* reason) {
+    std::vector<MenuClick> dropped;
     {
-        std::lock_guard<std::mutex> guard(pending_menu_commands_mutex_);
-        dropped.swap(pending_menu_commands_);
+        std::lock_guard<std::mutex> guard(pending_menu_clicks_mutex_);
+        dropped.swap(pending_menu_clicks_);
     }
-    if (dropped.empty()) {
-        return;
+    if (!dropped.empty()) {
+        log_format(L"menu: %s；丢弃 %zu 条待处理点击", reason, dropped.size());
     }
-    log_format(L"control: %s；丢弃 %zu 条待入队菜单指令", reason, dropped.size());
 }
 
-void Master::submit_command(std::string const& command) {
-    // 基线取“点击那一刻”的菜单结构：补取只需要知道生产端有没有换过菜单。
-    command_refetch_baseline_ = health_.snapshot().menus;
+void Master::abort_menu_posts() {
+    for (MenuPostJob& job : menu_post_jobs_) {
+        if (job.abort) {
+            job.abort->store(true);
+        }
+    }
+}
+
+bool Master::menu_click_allowed(std::string const& menu_id, std::string const& item_id,
+                                MenuNode const** node, wchar_t const** reason) const {
     if (closing_ || quit_requested_) {
-        log_line(L"command: 实例已在退出流程，丢弃点击的指令");
-        return;
+        if (reason != nullptr) *reason = L"实例正在退出";
+        return false;
     }
-    if (!configured_ || url_.empty()) {
-        log_line(L"command: 没有配置地址，指令不发送");
-        return;
+    if (menu_url_.empty() || menu_state_ != MenuConnectionState::Connected ||
+        !menu_conn_has_snapshot_) {
+        if (reason != nullptr) *reason = L"菜单未连接";
+        return false;
     }
-    if (pending_commands_.size() >= kMaxPendingCommands) {
-        pending_commands_.pop_front();
-        log_format(L"command: 待发指令队列溢出（容量 %zu），丢弃最旧的一条",
-                   kMaxPendingCommands);
+    MenuNode const* found = find_menu_leaf(menu_menus_, menu_id, item_id);
+    if (found == nullptr) {
+        if (reason != nullptr) *reason = L"菜单项不存在或已过期";
+        return false;
     }
-    pending_commands_.push_back(command);
-    if (command_send_active_) {
-        return;
+    if (!found->enabled) {
+        if (reason != nullptr) *reason = L"菜单项已置灰";
+        return false;
     }
-    start_command_send();
+    for (MenuPending const& pending : menu_pending_) {
+        if (pending.menu_id == menu_id && pending.item_id == item_id) {
+            if (reason != nullptr) *reason = L"菜单项有待处理的操作";
+            return false;
+        }
+    }
+    if (node != nullptr) *node = found;
+    return true;
 }
 
-void Master::start_command_send() {
-    while (!pending_commands_.empty()) {
-        if (closing_ || quit_requested_) {
-            drop_pending_commands(L"实例正在退出");
-            return;
+void Master::enqueue_menu_click(std::string const& menu_id, std::string const& item_id) {
+    bool overflow = false;
+    {
+        std::lock_guard<std::mutex> guard(pending_menu_clicks_mutex_);
+        if (pending_menu_clicks_.size() >= kMaxPendingMenuClicks) {
+            pending_menu_clicks_.erase(pending_menu_clicks_.begin());
+            overflow = true;
         }
-        if (!configured_ || url_.empty()) {
-            drop_pending_commands(L"没有配置地址");
-            return;
-        }
-        std::string body = std::move(pending_commands_.front());
-        pending_commands_.pop_front();
-
-        CommandSend send;
-        send.abort = std::make_shared<std::atomic<bool>>(false);
-        send.slot = std::make_shared<CommandSlot>();
-        send.source_generation = source_generation_;
-        auto* context = new CommandSendContext();
-        context->url = url_;
-        context->body = body;
-        context->limits = HttpLimits{kMaxBodyBytes, kMaxRedirects, kCommandTimeoutMs};
-        context->abort = send.abort;
-        context->slot = send.slot;
-        context->notify = server_.window();
-
-        HANDLE const thread =
-            ::CreateThread(nullptr, 0, &command_thread_entry, context, 0, nullptr);
-        if (thread == nullptr) {
-            delete context;
-            log_format(L"command: 创建回传线程失败：%s", last_error_text().c_str());
-            continue;  // 这一条不重试；下一条独立点击各自再试一次
-        }
-        send.thread = thread;
-        command_sends_.push_back(std::move(send));
-        command_send_active_ = true;
-        // 指令正文原样记录（不遮蔽）：判断“什么算敏感”是生产端的事，日志层不做这个决定。
-        log_format(L"command: 发出指令（%zu 字节，地址 %s）：%s", body.size(), redact(url_).c_str(),
-                   wide_from_utf8(body).c_str());
-        return;
+        pending_menu_clicks_.push_back(MenuClick{menu_id, item_id});
+    }
+    if (overflow) {
+        log_format(L"menu: 点击交接队列溢出（容量 %zu），丢弃最旧的一条",
+                   kMaxPendingMenuClicks);
+    }
+    if (!::PostMessageW(server_.window(), kMsgMenuCommand, 0, 0)) {
+        log_line(L"menu: 点击入队后唤醒失败");
     }
 }
 
-void Master::on_command_done() {
-    bool erased = false;
-    for (auto it = command_sends_.begin(); it != command_sends_.end();) {
-        bool done = false;
-        HttpResult result;
-        {
-            std::lock_guard<std::mutex> guard(it->slot->mutex);
-            done = it->slot->done;
-            result = it->slot->result;
+void Master::process_pending_menu_clicks() {
+    std::vector<MenuClick> queued;
+    {
+        std::lock_guard<std::mutex> guard(pending_menu_clicks_mutex_);
+        queued.swap(pending_menu_clicks_);
+    }
+    for (MenuClick const& click : queued) {
+        process_menu_click(click.menu_id, click.item_id);
+    }
+}
+
+void Master::process_menu_click(std::string const& menu_id, std::string const& item_id) {
+    MenuNode const* node = nullptr;
+    wchar_t const* reason = nullptr;
+    if (!menu_click_allowed(menu_id, item_id, &node, &reason)) {
+        std::wstring text = L"菜单项当前不可用";
+        if (reason != nullptr && *reason != L'\0') {
+            text += L"：";
+            text += reason;
         }
-        if (!done) {
+        log_line(L"menu: 忽略点击：" + text);
+        if (widget_created_) {
+            widget_.show_notification(text);
+        }
+        return;
+    }
+    if (menu_pending_.size() >= kMaxMenuPending) {
+        log_line(L"menu: 待处理指令已达上限，忽略点击");
+        if (widget_created_) {
+            widget_.show_notification(L"操作进行中，请稍后再试");
+        }
+        return;
+    }
+    std::string const request_id = "req_" + std::to_string(menu_generation_) + "_" +
+                                   std::to_string(next_menu_request_serial_++);
+    std::string const command = node->command;
+    std::string const body =
+        menu_command_body(menu_stream_id_, request_id, menu_id, item_id, command);
+    auto abort = std::make_shared<std::atomic<bool>>(false);
+    auto* context = new MenuPostContext();
+    context->generation = menu_generation_;
+    context->url = menu_url_;
+    context->body = body;
+    context->request_id = request_id;
+    context->stream_id = menu_stream_id_;
+    context->limits = HttpLimits{kMaxBodyBytes, 0, kMenuPostTimeoutMs};
+    context->abort = abort;
+    context->queue = menu_post_outcomes_;
+    context->notify = server_.window();
+    HANDLE const thread = ::CreateThread(nullptr, 0, &menu_post_thread_entry, context, 0, nullptr);
+    if (thread == nullptr) {
+        delete context;
+        log_format(L"menu: 创建指令线程失败：%s", last_error_text().c_str());
+        set_menu_feedback("failed", std::string());
+        return;
+    }
+    MenuPending pending;
+    pending.menu_id = menu_id;
+    pending.item_id = item_id;
+    pending.request_id = request_id;
+    pending.deadline_ms = monotonic_ms() + kMenuPostTimeoutMs;
+    pending.abort = abort;
+    menu_pending_.push_back(std::move(pending));
+    menu_post_jobs_.push_back(MenuPostJob{thread, abort, menu_generation_, request_id});
+    clear_menu_feedback();
+    touch_menu_view();
+    log_format(L"menu: 提交指令（菜单 %s，项 %s，请求 %s，地址 %s，%zu 字节）：%s",
+               wide_from_utf8(menu_id).c_str(), wide_from_utf8(item_id).c_str(),
+               wide_from_utf8(request_id).c_str(), redact(menu_url_).c_str(), body.size(),
+               wide_from_utf8(command).c_str());
+}
+
+void Master::handle_menu_snapshot(MenuEvent const& event) {
+    if (!menu_conn_has_snapshot_) {
+        menu_conn_has_snapshot_ = true;
+        menu_state_ = MenuConnectionState::Connected;
+        menu_epoch_ = event.epoch;
+        menu_stream_id_ = event.stream_id;
+        menu_revision_ = event.revision;
+        menu_has_revision_ = true;
+        menu_menus_ = event.menus;
+        touch_menu_view();
+        log_format(L"menu: 已连接（revision %lld，%zu 棵菜单）", event.revision,
+                   event.menus.size());
+        return;
+    }
+    if (event.stream_id != menu_stream_id_ || event.epoch != menu_epoch_) {
+        log_line(L"menu: 同一连接的 epoch/streamId 发生变化，丢弃并重新同步");
+        request_menu_resync();
+        return;
+    }
+    if (event.revision <= menu_revision_) {
+        log_format(L"menu: 丢弃重复或旧 revision（%lld <= %lld）", event.revision,
+                   menu_revision_);
+        return;
+    }
+    menu_revision_ = event.revision;
+    menu_menus_ = event.menus;
+    touch_menu_view();
+    log_format(L"menu: 菜单已更新（revision %lld，%zu 棵）", event.revision, event.menus.size());
+}
+
+void Master::handle_menu_result(MenuEvent const& event) {
+    if (menu_state_ != MenuConnectionState::Connected || !menu_conn_has_snapshot_) {
+        return;
+    }
+    auto found = menu_pending_.end();
+    for (auto it = menu_pending_.begin(); it != menu_pending_.end(); ++it) {
+        if (it->request_id == event.request_id) {
+            found = it;
+            break;
+        }
+    }
+    if (found == menu_pending_.end()) {
+        log_format(L"menu: 忽略没有对应 pending 的执行结果（请求 %s）",
+                   wide_from_utf8(event.request_id).c_str());
+        return;
+    }
+    menu_pending_.erase(found);
+    touch_menu_view();
+    if (event.status == "committed" || event.status == "unchanged") {
+        if (event.status == "committed" && event.revision > menu_revision_) {
+            log_line(L"menu: 收到 committed 结果但还没见到新 revision 的全量菜单，重新同步");
+            request_menu_resync();
+        }
+        clear_menu_feedback();
+        log_format(L"menu: 指令 %s 完成（%s，revision %lld）",
+                   wide_from_utf8(event.request_id).c_str(), wide_from_utf8(event.status).c_str(),
+                   event.revision);
+        return;
+    }
+    set_menu_feedback(event.status, event.message);
+    log_format(L"menu: 指令 %s 未成功（%s，revision %lld）",
+               wide_from_utf8(event.request_id).c_str(), wide_from_utf8(event.status).c_str(),
+               event.revision);
+}
+
+void Master::handle_menu_disconnected(std::string const& detail) {
+    MenuConnectionState const previous = menu_state_;
+    menu_conn_has_snapshot_ = false;
+    menu_state_ = menu_url_.empty() ? MenuConnectionState::Disabled
+                                    : MenuConnectionState::Disconnected;
+    bool const had_pending = !menu_pending_.empty();
+    if (had_pending) {
+        for (MenuPending& pending : menu_pending_) {
+            if (pending.abort) {
+                pending.abort->store(true);
+            }
+        }
+        menu_pending_.clear();
+        set_menu_feedback("unknown", std::string());
+    }
+    abort_menu_posts();
+    if (previous != menu_state_ || had_pending) {
+        touch_menu_view();
+    }
+    log_format(L"menu: 连接断开（%s）%s", wide_from_utf8(detail).c_str(),
+               had_pending ? L"；待处理指令结果未知" : L"");
+}
+
+void Master::request_menu_resync() {
+    if (menu_control_) {
+        menu_control_->request_resync();
+    }
+}
+
+void Master::pump_menu_pending(long long now) {
+    bool timed_out = false;
+    for (auto it = menu_pending_.begin(); it != menu_pending_.end();) {
+        if (now >= it->deadline_ms) {
+            if (it->abort) {
+                it->abort->store(true);
+            }
+            it = menu_pending_.erase(it);
+            timed_out = true;
+        } else {
             ++it;
+        }
+    }
+    if (timed_out) {
+        touch_menu_view();
+        set_menu_feedback("unknown", std::string());
+        log_line(L"menu: 指令在规定时间内没有回执，结果未知，重新同步");
+        request_menu_resync();
+    }
+}
+
+void Master::drain_menu_events() {
+    if (!menu_events_) {
+        return;
+    }
+    while (std::unique_ptr<MenuIncoming> incoming = menu_events_->pop()) {
+        if (incoming->generation != menu_generation_) {
             continue;
         }
-        if (it->thread != nullptr) {
-            ::CloseHandle(it->thread);
-            it->thread = nullptr;
+        switch (incoming->kind) {
+            case MenuIncoming::Kind::Connecting:
+                menu_conn_has_snapshot_ = false;
+                if (menu_state_ != MenuConnectionState::Connecting) {
+                    menu_state_ = MenuConnectionState::Connecting;
+                    touch_menu_view();
+                }
+                break;
+            case MenuIncoming::Kind::Snapshot:
+                handle_menu_snapshot(incoming->event);
+                break;
+            case MenuIncoming::Kind::Result:
+                handle_menu_result(incoming->event);
+                break;
+            case MenuIncoming::Kind::Disconnected:
+                handle_menu_disconnected(incoming->detail);
+                break;
         }
-        std::uint64_t const send_generation = it->source_generation;
-        it = command_sends_.erase(it);
-        erased = true;
-        if (result.ok) {
-            if (send_generation == source_generation_) {
-                log_format(L"command: 生产端接受了指令（HTTP %ld）", result.status);
-                schedule_command_refetch(monotonic_ms());
-            } else {
-                log_line(L"command: 旧数据源的指令回传已完成，忽略结果且不触发补取");
+    }
+}
+
+void Master::drain_menu_post_outcomes() {
+    if (!menu_post_outcomes_) {
+        return;
+    }
+    while (std::unique_ptr<MenuPostOutcome> outcome = menu_post_outcomes_->pop()) {
+        if (outcome->generation != menu_generation_) {
+            continue;
+        }
+        if (menu_state_ != MenuConnectionState::Connected || !menu_conn_has_snapshot_ ||
+            outcome->stream_id != menu_stream_id_) {
+            continue;
+        }
+        auto found = menu_pending_.end();
+        for (auto it = menu_pending_.begin(); it != menu_pending_.end(); ++it) {
+            if (it->request_id == outcome->request_id) {
+                found = it;
+                break;
             }
-        } else {
-            log_format(L"command: 指令没有送达（%s）：%s",
-                       wide_from_utf8(http_failure_name(result.failure)).c_str(),
-                       wide_from_utf8(result.error).c_str());
+        }
+        if (found == menu_pending_.end()) {
+            continue;
+        }
+        if (outcome->result.ok && outcome->result.status == 202) {
+            found->acked = true;
+            found->deadline_ms = monotonic_ms() + kMenuResultTimeoutMs;
+            log_format(L"menu: 生产端已接收指令（HTTP 202，请求 %s）",
+                       wide_from_utf8(outcome->request_id).c_str());
+            continue;
+        }
+        std::string const status = outcome->result.ok ? "failed" : "unknown";
+        if (found->abort) {
+            found->abort->store(true);
+        }
+        menu_pending_.erase(found);
+        touch_menu_view();
+        set_menu_feedback(status, std::string());
+        log_format(L"menu: 指令提交未获受理（%s，HTTP %ld，请求 %s）：%s",
+                   wide_from_utf8(http_failure_name(outcome->result.failure)).c_str(),
+                   outcome->result.status, wide_from_utf8(outcome->request_id).c_str(),
+                   wide_from_utf8(outcome->result.error).c_str());
+        request_menu_resync();
+    }
+}
+
+void Master::clear_menu_state_for_source_change() {
+    for (MenuPending& pending : menu_pending_) {
+        if (pending.abort) {
+            pending.abort->store(true);
         }
     }
-    if (erased) {
-        command_send_active_ = !command_sends_.empty();
+    menu_pending_.clear();
+    menu_menus_.clear();
+    menu_epoch_.clear();
+    menu_stream_id_.clear();
+    menu_has_revision_ = false;
+    menu_revision_ = 0;
+    menu_conn_has_snapshot_ = false;
+    clear_menu_feedback();
+    drop_pending_menu_clicks(L"菜单源已切换");
+    touch_menu_view();
+}
+
+void Master::start_menu_source(std::wstring const& url) {
+    if (menu_control_) {
+        menu_control_->request_stop();
+        if (menu_thread_ != nullptr) {
+            retired_menu_threads_.push_back(menu_thread_);
+            menu_thread_ = nullptr;
+        }
+        menu_control_.reset();
     }
-    // 一次只发一条：当前在途结束后再取队首；退出/换源等门禁在 start_command_send 里再核。
-    if (!command_send_active_ && !pending_commands_.empty()) {
-        start_command_send();
+    abort_menu_posts();
+    clear_menu_state_for_source_change();
+    menu_url_ = url;
+    ++menu_generation_;
+    touch_menu_view();
+    if (menu_url_.empty()) {
+        menu_state_ = MenuConnectionState::Disabled;
+        log_line(L"menu: 菜单源已清空，不建立菜单连接");
+        return;
+    }
+    menu_state_ = MenuConnectionState::Connecting;
+    auto control = std::make_shared<MenuWorkerControl>();
+    auto* context = new MenuWorkerContext();
+    context->generation = menu_generation_;
+    context->url = menu_url_;
+    context->notify = server_.window();
+    context->queue = menu_events_;
+    context->control = control;
+    HANDLE const thread = ::CreateThread(nullptr, 0, &menu_worker_entry, context, 0, nullptr);
+    if (thread == nullptr) {
+        delete context;
+        menu_state_ = MenuConnectionState::Disconnected;
+        log_format(L"menu: 创建菜单连接线程失败：%s", last_error_text().c_str());
+        return;
+    }
+    menu_control_ = control;
+    menu_thread_ = thread;
+    log_format(L"menu: 菜单源已设置：%s（generation %llu）", redact(menu_url_).c_str(),
+               menu_generation_);
+}
+
+void Master::stop_menu_worker() {
+    if (menu_control_) {
+        menu_control_->request_stop();
+    }
+    if (menu_thread_ != nullptr) {
+        if (::WaitForSingleObject(menu_thread_, kShutdownJoinMs) != WAIT_OBJECT_0) {
+            log_line(L"deskfeed: 菜单连接线程未在预算内退出，放弃等待");
+        }
+        ::CloseHandle(menu_thread_);
+        menu_thread_ = nullptr;
+    }
+    for (HANDLE handle : retired_menu_threads_) {
+        if (handle != nullptr) {
+            if (::WaitForSingleObject(handle, kShutdownJoinMs) != WAIT_OBJECT_0) {
+                log_line(L"deskfeed: 旧菜单连接线程未在预算内退出，放弃等待");
+            }
+            ::CloseHandle(handle);
+        }
+    }
+    retired_menu_threads_.clear();
+    menu_control_.reset();
+}
+
+void Master::reap_menu_threads() {
+    for (auto it = retired_menu_threads_.begin(); it != retired_menu_threads_.end();) {
+        if (*it == nullptr || ::WaitForSingleObject(*it, 0) == WAIT_OBJECT_0) {
+            if (*it != nullptr) {
+                ::CloseHandle(*it);
+            }
+            it = retired_menu_threads_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = menu_post_jobs_.begin(); it != menu_post_jobs_.end();) {
+        if (it->thread != nullptr && ::WaitForSingleObject(it->thread, 0) == WAIT_OBJECT_0) {
+            ::CloseHandle(it->thread);
+            it = menu_post_jobs_.erase(it);
+        } else {
+            ++it;
+        }
     }
 }
 
-void Master::schedule_command_refetch(long long now) {
-    command_refetch_left_ = kCommandRefetchAttempts;
-    command_refetch_due_ms_ = now + kCommandRefetchDelayMs;
-    command_refetch_job_ = 0;
-    log_format(L"command: %lld ms 后开始短窗口补取（最多 %d 次，菜单结构一变就停）",
-               kCommandRefetchDelayMs, kCommandRefetchAttempts);
-}
 
-void Master::pump_command_refetch(long long now) {
-    if (command_refetch_left_ <= 0 || now < command_refetch_due_ms_) {
-        return;
-    }
-    // 已经有一次取数在跑：等它结束（或到墙钟截止）之后再来，绝不并开第二条。
-    if (!configured_ || active_job_id_ != 0) {
-        return;
-    }
-    start_job();
-    command_refetch_job_ = active_job_id_;
-    // 结算在 on_fetch_done 里；先把到期时间推后，免得结算之前每一轮都再补一次。
-    command_refetch_due_ms_ = now + kCommandRefetchDelayMs;
-    log_line(L"command: 补取一次（看生产端有没有换过菜单）");
-}
-
-void Master::settle_command_refetch(std::uint64_t job_id, long long now) {
-    if (command_refetch_job_ == 0 || job_id != command_refetch_job_) {
-        return;  // 定时取数的结果不参与补取结算
-    }
-    command_refetch_job_ = 0;
-    bool const changed =
-        !menus_structurally_equal(command_refetch_baseline_, health_.snapshot().menus);
-    if (changed) {
-        command_refetch_left_ = 0;
-        log_line(L"command: 补取已看到菜单结构变化，停止补取");
-        return;
-    }
-    if (command_refetch_left_ > 0) {
-        --command_refetch_left_;
-    }
-    if (command_refetch_left_ > 0) {
-        command_refetch_due_ms_ = now + kCommandRefetchDelayMs;
-    } else {
-        log_line(L"command: 补取窗口结束，菜单结构没有变化");
-    }
-}
 
 // ---------- 悬浮窗交回来的动作 ----------
 //
@@ -1282,9 +1921,8 @@ void Master::widget_menu_command_entry(void* context, std::wstring const& menu_i
 
 void Master::on_widget_menu_command(std::wstring const& menu_id, std::wstring const& node_id,
                                     std::wstring const& command) {
-    // 这里也在窗口过程里：只组装请求体并开线程；网络动作在 submit_command 里异步进行。
-    submit_command(command_body(utf8_from_wide(menu_id), utf8_from_wide(node_id),
-                                utf8_from_wide(command)));
+    (void)command;  // 不信任窗口带来的指令文本：按当前菜单树解析并重新校验。
+    enqueue_menu_click(utf8_from_wide(menu_id), utf8_from_wide(node_id));
 }
 
 void Master::widget_open_log_entry(void* context) {
@@ -1613,46 +2251,35 @@ ControlReply Master::on_control(ControlRequest const& request) {
         return ControlReply::Accepted;
     }
 
-    // 生产端菜单的一次点击：args 固定三项（菜单根 id、被点节点 id、指令原文）。这里只做
-    // 长度校验与入队（窗口过程不做网络、不等待），真正的 POST 在主循环里发。
+    // 生产端菜单的一次点击：args 固定三项（菜单根 id、被点节点 id、指令原文）。command 只做
+    // 长度校验，主进程**不信任**调用方带来的指令文本，按当前菜单树解析；这里只做校验与入队
+    // （窗口过程不做网络、不等待），真正的 POST 在主循环里发。
     if (request.op == ControlOp::MenuCommand) {
         if (request.args.size() != 3) {
             log_line(L"control: 菜单指令参数个数不对，拒绝");
             return ControlReply::BadRequest;
         }
-        std::vector<std::string> entry;
-        entry.reserve(3);
-        for (std::size_t index = 0; index < request.args.size(); ++index) {
-            std::string const utf8 = utf8_from_wide(request.args[index]);
-            std::size_t const limit = index == 2 ? kMaxCommandBytes : kMaxIdBytes;
-            if (utf8.empty() && index != 2) {
-                log_line(L"control: 菜单指令里的 id 为空，拒绝");
-                return ControlReply::BadRequest;
-            }
-            if (utf8.size() > limit) {
-                log_line(L"control: 菜单指令的字段超过协议上限，拒绝");
-                return ControlReply::BadRequest;
-            }
-            entry.push_back(utf8);
+        std::string const menu_id = utf8_from_wide(request.args[0]);
+        std::string const item_id = utf8_from_wide(request.args[1]);
+        std::string const command = utf8_from_wide(request.args[2]);
+        if (menu_id.empty() || item_id.empty()) {
+            log_line(L"control: 菜单指令里的 id 为空，拒绝");
+            return ControlReply::BadRequest;
         }
-        bool overflow = false;
-        {
-            std::lock_guard<std::mutex> guard(pending_menu_commands_mutex_);
-            if (pending_menu_commands_.size() >= kMaxPendingMenuCommands) {
-                // 有界初始交接：满了丢最旧的一条（保留最新的意图），并记录溢出日志。
-                pending_menu_commands_.erase(pending_menu_commands_.begin());
-                overflow = true;
-            }
-            pending_menu_commands_.push_back(std::move(entry));
+        if (menu_id.size() > kMaxIdBytes || item_id.size() > kMaxIdBytes ||
+            command.size() > kMaxCommandBytes) {
+            log_line(L"control: 菜单指令的字段超过协议上限，拒绝");
+            return ControlReply::BadRequest;
         }
-        if (overflow) {
-            log_format(L"control: 菜单指令队列溢出（容量 %zu），丢弃最旧的一条",
-                       kMaxPendingMenuCommands);
-        }
-        if (!::PostMessageW(server_.window(), kMsgMenuCommand, 0, 0)) {
-            log_line(L"control: 菜单指令入队后唤醒失败");
+        MenuNode const* node = nullptr;
+        wchar_t const* reason = nullptr;
+        if (!menu_click_allowed(menu_id, item_id, &node, &reason)) {
+            log_format(L"control: 菜单点击被拒绝（菜单 %s，项 %s，来自 pid %lu）：%s",
+                       wide_from_utf8(menu_id).c_str(), wide_from_utf8(item_id).c_str(),
+                       request.sender_pid, reason != nullptr ? reason : L"不可用");
             return ControlReply::Rejected;
         }
+        enqueue_menu_click(menu_id, item_id);
         log_format(L"control: 菜单指令已入队（来自 pid %lu）", request.sender_pid);
         return ControlReply::Accepted;
     }
@@ -1709,6 +2336,14 @@ ControlReply Master::apply_command(Command const& command, std::uint32_t sender_
         log_line(L"apply: 地址被拒绝：" + url_error);
         return ControlReply::Rejected;
     }
+    // 菜单源地址与数据源分开校验：空表示没有菜单源；非空必须能解析成 http/https。
+    UrlParts menu_parts;
+    std::wstring menu_error;
+    if (!command.menu_url.empty() &&
+        !url_crack(command.menu_url, menu_parts, menu_error)) {
+        log_line(L"apply: 菜单地址被拒绝：" + menu_error);
+        return ControlReply::Rejected;
+    }
 
     // 2. 生产者句柄（准备阶段：失败时不碰旧绑定）
     unsigned long const pid = command.has_pid ? command.pid : 0;
@@ -1721,6 +2356,7 @@ ControlReply Master::apply_command(Command const& command, std::uint32_t sender_
             return ControlReply::Rejected;
         }
         HANDLE const process = ::OpenProcess(SYNCHRONIZE, FALSE, pid);
+
         if (process == nullptr) {
             log_format(L"apply: 打不开 PID %lu：%s", pid, last_error_text().c_str());
             return ControlReply::Rejected;
@@ -1749,6 +2385,7 @@ ControlReply Master::apply_command(Command const& command, std::uint32_t sender_
     }
     SettingsFile candidate = *settings_;
     candidate.set(L"source", L"url", command.url, &changed, settings_error);
+    candidate.set(L"menu", L"url", command.menu_url, &changed, settings_error);
     if (command.has_poll_ms) {
         candidate.set(L"source", L"poll_ms",
                       std::to_wstring(schedule_clamp_poll(command.poll_ms).value), &changed,
@@ -1795,21 +2432,8 @@ ControlReply Master::apply_command(Command const& command, std::uint32_t sender_
     }
 
     if (url_changed) {
-        // 换源：清空旧源缓存、取消旧源在途取数与回传、丢弃待发点击，并立刻取新源。
+        // 换源：清空旧源缓存并取消旧源在途取数，立刻取新源。菜单源独立，不因读数换源而清空。
         cancel_active_job();
-        drop_pending_commands(L"数据源地址已切换");
-        drop_pending_menu_commands(L"数据源地址已切换");
-        command_refetch_left_ = 0;
-        command_refetch_job_ = 0;
-        if (!command_sends_.empty()) {
-            log_format(L"command: 数据源地址已切换，取消 %zu 条在途指令回传",
-                       command_sends_.size());
-            for (CommandSend& send : command_sends_) {
-                if (send.abort) {
-                    send.abort->store(true);
-                }
-            }
-        }
         ++source_generation_;
         url_ = command.url;
         configured_ = true;
@@ -1826,6 +2450,11 @@ ControlReply Master::apply_command(Command const& command, std::uint32_t sender_
         }
         log_format(L"apply: 地址未变（%s），按命令要求执行了重绑（binding generation %llu）",
                    redact(url_).c_str(), binding_generation_);
+    }
+    // 菜单源只在地址值变化时换代：换读数 URL 但菜单 URL 不变时菜单连接、菜单树、pending
+    // 全部保持；新值或清空才取消旧连接/清空旧状态并立刻连接新源。
+    if (command.menu_url != menu_url_) {
+        start_menu_source(command.menu_url);
     }
     if (command.has_pid) {
         log_format(L"apply: 绑定生产者 PID %lu", pid);
@@ -1948,7 +2577,6 @@ void Master::on_fetch_done(std::unique_ptr<FetchOutcome> outcome) {
         scheduler_.on_result(true, now);
         log_format(L"fetch: 成功，%zu 条%s", outcome->snapshot.items.size(),
                    outcome->snapshot.has_expires_at ? L"，带到期时间" : L"");
-        settle_command_refetch(outcome->job_id, now);
         return;
     }
 
@@ -1968,8 +2596,6 @@ void Master::on_fetch_done(std::unique_ptr<FetchOutcome> outcome) {
     scheduler_.on_result(false, now);
     log_format(L"fetch: 失败（%s）：%s", wide_from_utf8(failure_kind_name(kind)).c_str(),
                wide_from_utf8(reason).c_str());
-    // 补取失败也照样结算：消耗一次计数并在窗口内再试，别让一次失败把窗口卡死。
-    settle_command_refetch(outcome->job_id, now);
 }
 
 void Master::on_binding_exit(std::uint64_t generation) {
@@ -2003,8 +2629,7 @@ void Master::consume_quit(std::uint64_t wanted) {
     }
     closing_ = true;
     quit_requested_ = true;
-    drop_pending_commands(L"实例准备退出");
-    drop_pending_menu_commands(L"实例准备退出");
+    drop_pending_menu_clicks(L"实例准备退出");
     // 悬浮窗的右键菜单用 TrackPopupMenu 在本线程上开了一个**嵌套模态循环**；主循环在它返回
     // 之前跑不到 quit_requested_ 的判定处。EndMenu 结束的是**调用线程的**活动菜单——也就是我们
     // 自己那个窗口的菜单；没有活动菜单时它是无操作（返回值在这里不代表任何语义，所以不据此下结论）。
@@ -2031,8 +2656,7 @@ void Master::drain_pending_quits(long long now) {
 
 void Master::shutdown() {
     log_line(L"deskfeed: shutting down");
-    drop_pending_commands(L"实例正在关闭");
-    drop_pending_menu_commands(L"实例正在关闭");
+    drop_pending_menu_clicks(L"实例正在关闭");
     // 心跳先停：收尾过程中再触发一次 pump 只会往一条正在拆的路径上加事。
     server_.stop_heartbeat();
     // 取消是真的：HTTP 层每隔约 50 ms 看一次取消标志，并会关掉在途的请求句柄，
@@ -2053,23 +2677,31 @@ void Master::shutdown() {
         }
     }
     jobs_.clear();
-    // 指令回传线程：先置取消，再按上限等它退出；超时只记日志，不阻塞退出。
-    for (CommandSend& send : command_sends_) {
-        if (send.abort) {
-            send.abort->store(true);
-        }
-    }
-    for (CommandSend& send : command_sends_) {
-        if (send.thread != nullptr) {
-            if (::WaitForSingleObject(send.thread, kShutdownJoinMs) != WAIT_OBJECT_0) {
-                log_line(L"deskfeed: 指令回传线程未在预算内退出，放弃等待");
+    // 菜单连接线程与菜单指令线程：先取消，再按上限等它退出；超时只记日志，不阻塞退出。
+    stop_menu_worker();
+    abort_menu_posts();
+    for (MenuPostJob& job : menu_post_jobs_) {
+        if (job.thread != nullptr) {
+            if (::WaitForSingleObject(job.thread, kShutdownJoinMs) != WAIT_OBJECT_0) {
+                log_line(L"deskfeed: 菜单指令线程未在预算内退出，放弃等待");
             }
-            ::CloseHandle(send.thread);
-            send.thread = nullptr;
+            ::CloseHandle(job.thread);
+            job.thread = nullptr;
         }
     }
-    command_sends_.clear();
-    // 线程都收完了（或已经放弃等待）：停止接受新结果。队列对象本身由 shared_ptr 活着——
+    menu_post_jobs_.clear();
+    for (MenuPending& pending : menu_pending_) {
+        if (pending.abort) {
+            pending.abort->store(true);
+        }
+    }
+    menu_pending_.clear();
+    if (menu_events_) {
+        menu_events_->stop_accepting();
+    }
+    if (menu_post_outcomes_) {
+        menu_post_outcomes_->stop_accepting();
+    }
     // 万一还有线程没真正 return，它手里那份所有权会让队列与锁继续有效，直到它自己结束。
     // 绝不在还有线程可能碰它的时候销毁队列。
     if (outcomes_) {
@@ -2099,6 +2731,7 @@ int Master::run() {
     // 先读磁盘上的调度配置：即使启动命令一个调度开关都不给，也要沿用保存的值；
     // 命令里显式给的 --poll-ms / --retry-ms / --timeout-ms 随后覆盖它。
     SourceSettings source = settings_ ? settings_->read_source() : SourceSettings{};
+    std::wstring startup_menu_url;
     ScheduleConfig config;
     config.poll_ms = schedule_clamp_poll(source.poll_ms).value;
     config.retry_ms = schedule_clamp_retry(source.retry_ms).value;
@@ -2134,6 +2767,15 @@ int Master::run() {
             health_.set_configured(false);
             log_line(L"deskfeed: 没有保存的地址；显示“未配置 URL”");
         }
+        if (!source.menu_url.empty()) {
+            UrlParts menu_parts;
+            std::wstring menu_error;
+            if (url_crack(source.menu_url, menu_parts, menu_error)) {
+                startup_menu_url = source.menu_url;
+            } else {
+                log_line(L"deskfeed: 保存的菜单地址不合法：" + menu_error);
+            }
+        }
     }
 
     // 到这里为止首份状态**已经被接受**了：
@@ -2145,6 +2787,11 @@ int Master::run() {
         server_.destroy();
         log_close();
         return 7;
+    }
+
+    // 保存的菜单源独立于读数：没有读数地址时也可以单独建立菜单连接。
+    if (command_.kind != CommandKind::Apply && !startup_menu_url.empty()) {
+        start_menu_source(startup_menu_url);
     }
 
     // 显示面一就位就先发一帧（force）：读端一挂上就该有东西可读，不必等第一次取数回来。
@@ -2177,6 +2824,12 @@ int Master::run() {
             long long const expiry_wait = expiry - wall_ms();
             if (expiry_wait < wait) {
                 wait = expiry_wait;
+            }
+        }
+        for (MenuPending const& pending : menu_pending_) {
+            long long const pending_wait = pending.deadline_ms - now;
+            if (pending_wait < wait) {
+                wait = pending_wait;
             }
         }
         if (wait < 0) {
@@ -2289,27 +2942,27 @@ bool Master::on_window_message(UINT message, WPARAM wparam, LPARAM lparam) {
             // 悬浮窗可显示，请求到此为止（不建窗口、不注入）。
             show_requested_ = true;
             return true;
-        case kMsgCommandDone:
-            // 指令回传线程结束：结果在槽里，出队结算（这条消息同样不带指针）。
+        case kMsgMenuEvent:
+            // 菜单连接线程送来事件/状态（队列里，不在消息里带指针）：出队推进状态机后再发帧。
             (void)wparam;
             (void)lparam;
-            on_command_done();
+            drain_menu_events();
+            pump(true);
             return true;
-        case kMsgMenuCommand: {
-            // 任务栏菜单点中的生产端叶子：把队列里的（根 id、节点 id、指令）逐条发出去。
-            std::vector<std::vector<std::string>> queued;
-            {
-                std::lock_guard<std::mutex> guard(pending_menu_commands_mutex_);
-                queued.swap(pending_menu_commands_);
-            }
-            for (std::vector<std::string> const& entry : queued) {
-                if (entry.size() != 3) {
-                    continue;
-                }
-                submit_command(command_body(entry[0], entry[1], entry[2]));
-            }
+        case kMsgMenuPostDone:
+            // 菜单指令 POST 线程结束：结果在队列里，出队结算（同样不带指针）。
+            (void)wparam;
+            (void)lparam;
+            drain_menu_post_outcomes();
+            pump(true);
             return true;
-        }
+        case kMsgMenuCommand:
+            // 任务栏/悬浮窗点中的生产端叶子：按当前菜单树逐条校验并提交（网络在独立线程）。
+            (void)wparam;
+            (void)lparam;
+            process_pending_menu_clicks();
+            pump(true);
+            return true;
         default:
             break;
     }
@@ -2380,8 +3033,9 @@ void Master::pump(bool from_modal_dispatch) {
         start_job();
     }
 
-    // 指令回传成功之后的短窗口补取：只在没有取数在跑时补一次，不改变轮询节奏。
-    pump_command_refetch(now);
+    // 菜单源：回收已结束的连接/指令线程，检查 pending 是否超过回执期限。
+    reap_menu_threads();
+    pump_menu_pending(now);
 
     if (show_requested_) {
         show_requested_ = false;
@@ -2443,6 +3097,38 @@ std::string Master::inspect_json() const {
            ",\"retryMs\":" + std::to_string(schedule_.retry_ms) +
            ",\"timeoutMs\":" + std::to_string(schedule_.timeout_ms) + "}";
     out += ",\"nextFetchInMs\":" + std::to_string(next_fetch);
+
+    // 菜单源的运行状态：只暴露脱敏地址、连接状态、代次、最后 revision、pending 数量与最近结果
+    // 状态，不暴露 streamId、菜单内容、指令文本或生产端原始提示。
+    bool menu_removed = false;
+    std::wstring const menu_redacted = url_redact(menu_url_, &menu_removed);
+    char const* menu_connection = "disabled";
+    switch (menu_state_) {
+        case MenuConnectionState::Disabled: menu_connection = "disabled"; break;
+        case MenuConnectionState::Connecting: menu_connection = "connecting"; break;
+        case MenuConnectionState::Connected: menu_connection = "connected"; break;
+        case MenuConnectionState::Disconnected: menu_connection = "disconnected"; break;
+    }
+    out += ",\"menuUrl\":" + json_wstring(menu_redacted);
+    out += ",\"menuConfigured\":" + std::string(menu_url_.empty() ? "false" : "true");
+    out += ",\"menuGeneration\":" + std::to_string(menu_generation_);
+    out += ",\"menuConnection\":\"";
+    out += menu_connection;
+    out += "\"";
+    out += ",\"menuRevision\":";
+    if (menu_has_revision_) {
+        out += std::to_string(menu_revision_);
+    } else {
+        out += "null";
+    }
+    out += ",\"menuPendingCount\":" + std::to_string(menu_pending_.size());
+    out += ",\"menuFeedback\":";
+    if (menu_feedback_.present) {
+        out += "{\"status\":" + json_string(menu_feedback_.status) + "}";
+    } else {
+        out += "null";
+    }
+    out += ",\"menuRootCount\":" + std::to_string(menu_menus_.size());
 
     // 托盘屏幕的持久配置（不是本次退化后的实际落点）。键不存在时 enabled 为空表，
     // configured=false 表示运行期按“仅主屏”的缺省处理；退化不修改它。
@@ -2657,7 +3343,93 @@ int inspect_instance(std::wstring const& class_name, std::wstring const& scope) 
 
 }  // namespace
 
+// 仅测试用：在隔离且无界面的实例上模拟一次菜单点击（经隐藏控制通道投递 ControlOp::MenuCommand）。
+// 不是生产常规入口：必须同时给 --scope（非空）与 --headless/--mock；任一不满足按用法错误退出。
+// 只转发（menu 根 id、item 叶子 id，command 传空串），主进程仍按当前菜单树独立校验。
+// 退出码：0 已接受入队；2 用法错误；5 没有实例或 IPC 未确认；6 被拒绝（过期/置灰/分组/不存在/pending/断线）。
+bool run_test_menu_click(std::vector<std::wstring> const& args, int& result) {
+    bool present = false;
+    std::wstring menu_id;
+    std::wstring item_id;
+    std::wstring scope;
+    bool headless = false;
+    for (std::size_t index = 0; index < args.size(); ++index) {
+        std::wstring const& arg = args[index];
+        if (arg == L"--menu-click") {
+            if (index + 2 >= args.size()) {
+                console_write_stderr(L"deskfeed: --menu-click 需要 <menu-id> <item-id>\n");
+                result = 2;
+                return true;
+            }
+            menu_id = args[++index];
+            item_id = args[++index];
+            present = true;
+        } else if (arg == L"--scope" || arg == L"--test-instance") {
+            if (index + 1 >= args.size()) {
+                console_write_stderr(L"deskfeed: --scope 后面要跟实例名\n");
+                result = 2;
+                return true;
+            }
+            scope = args[++index];
+        } else if (arg == L"--headless" || arg == L"--mock") {
+            headless = true;
+        } else if (arg == L"--state-dir") {
+            if (index + 1 >= args.size()) {
+                result = 2;
+                return true;
+            }
+            ++index;
+        } else {
+            console_write_stderr(L"deskfeed: --menu-click 只接受 --scope/--headless/--state-dir：" + arg +
+                                 L"\n");
+            result = 2;
+            return true;
+        }
+    }
+    if (!present) {
+        return false;
+    }
+    if (!headless || menu_id.empty() || item_id.empty()) {
+        console_write_stderr(L"deskfeed: --menu-click 仅用于隔离无界面测试，必须带 --scope 与 --headless\n");
+        result = 2;
+        return true;
+    }
+    if (scope.empty()) {
+        scope = instance_suffix();
+    }
+    std::wstring scope_error;
+    if (!scope_validate(scope, scope_error)) {
+        console_write_stderr(L"deskfeed: " + scope_error + L"\n");
+        result = 2;
+        return true;
+    }
+    std::wstring const class_name = scoped_name(kControlWindowClassBase, scope);
+    ControlRequest request;
+    request.op = ControlOp::MenuCommand;
+    request.sender_pid = ::GetCurrentProcessId();
+    request.args = {menu_id, item_id, L""};
+    ControlReply reply = ControlReply::BadRequest;
+    std::string error;
+    if (!control_send(class_name, request, kControlSendTimeoutMs, reply, error)) {
+        console_write_stderr(L"deskfeed: 没有运行中的实例或没有收到确认（" +
+                             wide_from_utf8(error) + L"）\n");
+        result = 5;
+        return true;
+    }
+    if (reply == ControlReply::Accepted) {
+        result = 0;
+    } else {
+        console_write_stderr(L"deskfeed: 菜单点击被拒绝\n");
+        result = 6;
+    }
+    return true;
+}
+
 int master_main(std::vector<std::wstring> const& args) {
+    int click_result = 0;
+    if (run_test_menu_click(args, click_result)) {
+        return click_result;
+    }
     Command command;
     std::wstring parse_error;
     if (!command_parse(args, command, parse_error)) {

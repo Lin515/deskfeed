@@ -12,14 +12,25 @@ ctest --test-dir .agent/build/debug --output-on-failure
 ```
 
 `deskfeed-tests.exe` 覆盖：JSON 严格解析与深度上限、`expiresAtMs` 的数值整数语义、容量边界、
-单行/空白判据、完整替换、失效与恢复、独立到期与不续期、首份即过期、调度夹取、命令行解析、
-实例名白名单、控制通道线格式、地址解析/脱敏/点段合并、设置文件保留其它键、进程绑定的“已退出”拒绝、
+单行/空白判据、完整替换、失效与恢复、独立到期与不续期、首份即过期、调度夹取、命令行解析
+（含 `--menu-url` 与 `--url` 的配对、空地址与清空语义）、实例名白名单、控制通道线格式、
+地址解析/脱敏/点段合并、设置文件保留其它键与 `[menu] url` 的读写、进程绑定的“已退出”拒绝、
 回环 HTTP 的整次墙钟预算与取消、显示帧编解码与显示邮箱（每次读的帧头校验、生产者退出后不再交出
-陈旧帧、消费者始终绑定原生产者身份）、帧里生产端菜单节的嵌套/√/置灰往返与容量、形状拒绝
-（根数、节点总数、层级、分组与叶子二选一）、托盘屏幕配置的解析/规范化与退化规则、主进程屏幕配置的
-落盘与配置变化后的重发帧、检查器输出的严格 JSON（含 `menus` 整棵树）与 `--stdin` 的管道输入、
-控制通道 `MenuCommand` 的三参数原样往返、
-以及条件退出与 `--wait-exit-ms` 的“等到实例真的退出 / 拿不到证据就返回 5 且不发 IPC”两条路径。
+陈旧帧、消费者始终绑定原生产者身份）、帧里生产端菜单节的嵌套/√/置灰往返与容量、
+托盘屏幕配置的解析/规范化与退化规则、主进程屏幕配置的落盘与配置变化后的重发帧、
+检查器输出的严格 JSON（快照不再输出 `menus`，旧快照里的 `menus` 被忽略）与 `--stdin` 的管道输入、
+控制通道 `MenuCommand` 的三参数原样往返、条件退出与 `--wait-exit-ms` 的“等到实例真的退出 /
+拿不到证据就返回 5 且不发 IPC”两条路径。
+
+菜单源相关用例覆盖：`menu_event_validate` 对 `menu.snapshot` 与 `command.result` 的字段、容量、
+标识字符集与长度、`revision` 非负安全整数、`status` 枚举、`message` 单行与字节上限的校验，
+菜单树形状拒绝（根数、节点总数、层级、分组与叶子二选一）；SSE 读取的分帧（CRLF/LF/CR、多行 data、
+注释心跳）、UTF-8、`text/event-stream` 与 charset、仅 200 接纳、不跟随重定向、单事件 1 MiB 上限、
+空闲超时、停止与取消；逐条校验不判跨事件规则，由主进程判定首条必须为 `menu.snapshot`、同连接
+`revision` 单调与 `epoch` / `streamId` 不变、`requestId` 归属 pending 指令、重复/旧 `revision` 丢弃、
+畸形事件断开重连；菜单源与读数健康相互独立、断开时菜单保留并置灰、换源/清空菜单源时清空；
+点击后同项 pending 禁点、不乐观改勾选、`202` 只表示接收、结果只认原连接的 `command.result`、
+不重试也不在点击后补取或比较菜单。
 启动完整性另有一条纯判据用例：只有会碰任务栏的 `Start` / `Apply` 才要求中完整性；`--headless` /
 `--no-taskbar` 与查询/退出类命令都不重启（真实重启要在同一用户的会话里做，离线用例不碰）。
 全部离线：不读凭据、不连外网、不注入、不碰用户正在跑的实例（回环用例只连 `127.0.0.1`）。
@@ -28,7 +39,7 @@ CTest 注册 8 条：
 
 | 用例 | 内容 |
 | --- | --- |
-| `deskfeed-tests` | 协议/状态机/帧/邮箱/检查器/主进程事务与条件退出 |
+| `deskfeed-tests` | 协议/状态机/帧/邮箱/检查器/主进程事务与条件退出/菜单流事件与菜单源 |
 | `deskfeed-native-tests` | 负载侧：显示帧消费策略、钩子门收尾协议、C++/SEH 边界、导入表改写、回收门位、真 DLL 的 `status` / `glue` / `failclosed` / 进程守卫 |
 | `deskfeed-supervisor-tests` | 主进程侧任务栏编排，配 `deskfeed-fake-injector`（**不注入任何进程**的假注入器） |
 | `deskfeed-tools-tests` | 注入器工具：目标解析、远程调用超时与迟到写者、per-target 租约与真实动作路径（配 `deskfeed-test-remote-writer`、`deskfeed-test-fixture-payload`、`deskfeed-tools-fixture-host`、`deskfeed-probe-producer-child` 与 `deskfeed-test-retained-fixture` 五个**测试专用**夹具） |
@@ -147,16 +158,12 @@ mutex/event/mapping）。这条**绝对**断言是环境依赖的错误：Debug 
 
 ```json
 {"accept":true,"kind":"none","message":"","bodyBytes":210,"version":1,"expiresAtMs":1791825470141,
- "items":[{"id":"cpu","label":"CPU","value":"54℃","state":"ok","detail":"最近一次采样结果"}],
- "menus":[{"id":"gpt","label":"切换 GPT 账号","children":[{"id":"acc-1","label":"主号",
-   "command":"Switch acc-1","checked":true,"enabled":true,"keepOpen":true,"children":[]}]}]}
+ "items":[{"id":"cpu","label":"CPU","value":"54℃","state":"ok","detail":"最近一次采样结果"}]}
 ```
 
-`menus` 是生产端菜单的**整棵树**原样搬运（`id` / `label` / `command` / `checked` / `enabled` /
-`keepOpen` / `children`）；没有菜单与拒绝路径都是空数组。检查器不解释菜单语义，只让你离线看清
-生产端到底下发了什么（`tests/tests.cpp` 的 `check_report_json_carries_the_producer_menu_tree`
-钉住这一点）。
-人读模式另打一行 `menus: <根数> root(s), <节点数> node(s)` 与每个根的 id/label。
+检查器只校验读数快照，不再输出菜单；旧生产端正文里仍带的 `menus` 按未知字段忽略
+（`tests/tests.cpp` 的 `check_report_json_ignores_legacy_menus` 钉住这一点）。菜单流事件由
+`menu_event_validate` 校验，不在检查器的 `--file` / `--url` 报告里；检查器也不验证菜单树的形状。
 
 `kind` 是校验原因（`too-large` / `encoding` / `parse` / `root` / `version` / `items` / `item-shape` /
 `required-field` / `field-type` / `field-limit` / `item-count` / `duplicate-id` / `empty-id` /
@@ -222,13 +229,14 @@ Get-Content inspect.json
 | 组别 | 用例 |
 | --- | --- |
 | 完整快照 | 顺序、遗漏删除、空数组立即清空；清空后失败无旧值复活 |
-| 校验与容量 | 未知字段忽略；类型/必填/版本/state/id/重复 id 整份拒绝；业务 `error` 不串项；所有容量临界值；UTF-8/BOM/null/单行/多行 |
+| 校验与容量 | 未知字段忽略（含旧快照里的 `menus`）；类型/必填/版本/state/id/重复 id 整份拒绝；业务 `error` 不串项；所有容量临界值；UTF-8/BOM/null/单行/多行 |
 | 失效与恢复 | 第一次失败无值显示红 `ERROR`；有值立即全红且无保留截止；合法新值恢复各项 `state` |
 | 到期 | 未声明不推断年龄；声明后独立生效；反复 200 旧快照不续期；首份过期非空快照显示红值 |
 | HTTP | **单元层**（CTest 内的 `deskfeed-tests`，只连进程内 `127.0.0.1` 的 mock 生产端）：仅 200 接纳、204/304 不代替清空、有界 redirect、正文超限、慢头部/慢滴流、取消；**真实 HTTPS/TLS** 不在 CTest 里，见下面"独立 HTTPS 检查器验收" |
-| 配置事务 | URL 落盘/重启独立、PID 不落盘、无 URL、不同字符串换源清缓存、同 URL 重绑；非法 PID/保存失败整条无副作用 |
+| 配置事务 | 数据源与菜单源 URL 落盘/重启独立、`--menu-url` 必须配 `--url`、省略即清空、手写 `[menu] url` 独立生效、PID 不落盘、无 URL、不同字符串换源清缓存、同 URL 重绑、仅换读数 URL 保持菜单连接、换/清菜单源独立换代并清空；非法 PID/地址/保存失败整条无副作用 |
+| 菜单源与指令 | `menu_event_validate` 字段/容量/标识/状态/消息与菜单树形状；SSE 分帧、心跳、1 MiB、UTF-8、`text/event-stream`、仅 200、不重定向、空闲超时、停止/取消；首条必须 `menu.snapshot`、`revision` 单调、`epoch`/`streamId` 连接内不变、`requestId` 归属 pending、重复/旧 `revision` 丢弃、畸形断开重连；菜单与读数健康独立；断开置灰、换源清空、重连同步；同项 pending 禁点、不乐观勾选、`202` 只表示接收、结果只认原连接的 `command.result`、不重试不补取 |
 | 命令与竞态 | 无参不接管、`--url` 单独解绑、并发短命客户端、就绪/发送超时、迟到旧 HTTP、旧绑定退出不影响新绑定 |
-| 显示与任务栏 | 显示帧/邮箱与负载侧收尾协议在**离线与自测宿主**范围内已验证（含进程守卫与两侧 DLL 审计）；生产端菜单在帧里（v3）与悬浮窗/托盘菜单里的重建、√/置灰、点击转交与命令号映射有离线用例；负载侧的任务栏菜单构建与 `MenuCommand` 转交只有**线格式与建模**层面的离线覆盖，**真机任务栏菜单的渲染与点击尚未验收**；托盘屏幕配置的解析、退化规则与主进程落盘/重发帧有离线用例；通知区域图标的单击不动作/双击走显示请求、`--hidden` 不绕过，有隐藏窗口用例（用例里不登记真实托盘图标）；自测宿主的真实 XAML `--feed --cores 1/2/3` 矩阵按"卸载引用必须正好为 1"硬判（见下一节）；**真机多显示器任务栏**已验收（2026-10-24：两块 2560×1440、96 DPI 的显示器上注入真机 explorer，单主屏／仅副屏／双屏／全部关闭四种配置的块落点与增删都正确，屏幕归属靠 `Start` 锚点唯一命中；同一环境还顺带验证了 `--stop` 能真正卸载模块） |
+| 显示与任务栏 | 显示帧/邮箱与负载侧收尾协议在**离线与自测宿主**范围内已验证（含进程守卫与两侧 DLL 审计）；生产端菜单在帧里（v3）与悬浮窗/托盘菜单里的重建、√/置灰、点击转交与命令号映射有离线用例（菜单由主进程从独立菜单源合成进帧）；负载侧的任务栏菜单构建与 `MenuCommand` 转交只有**线格式与建模**层面的离线覆盖，**真机任务栏菜单的渲染与点击尚未验收**；托盘屏幕配置的解析、退化规则与主进程落盘/重发帧有离线用例；通知区域图标的单击不动作/双击走显示请求、`--hidden` 不绕过，有隐藏窗口用例（用例里不登记真实托盘图标）；自测宿主的真实 XAML `--feed --cores 1/2/3` 矩阵按"卸载引用必须正好为 1"硬判（见下一节）；**真机多显示器任务栏**已验收（2026-10-24：两块 2560×1440、96 DPI 的显示器上注入真机 explorer，单主屏／仅副屏／双屏／全部关闭四种配置的块落点与增删都正确，屏幕归属靠 `Start` 锚点唯一命中；同一环境还顺带验证了 `--stop` 能真正卸载模块） |
 
 ### 负载卸载引用判据（`--feed --cores 2/3`，2026-10-13）
 

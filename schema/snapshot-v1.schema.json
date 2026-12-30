@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://deskfeed.invalid/schema/snapshot-v1.schema.json",
   "title": "DeskFeed snapshot v1",
-  "description": "DeskFeed 只跟一个端点打交道：GET 取回一份完整快照，POST 把用户点中的菜单指令送回。未知字段在各层都被忽略；已知字段非法、必填缺失、版本不支持、id 重复或超出容量边界时整份拒绝，不做部分接纳。Schema 只能表达字段类型、state 枚举、条目数、menus 的结构与 expiresAtMs 的数值范围；UTF-8 字节上限（id 128 / label 256 / value 1024 / detail 16384 / command 1024）、正文 1 MiB、JSON 嵌套深度 32、id 唯一、菜单层级深度 3 与节点总数 128、菜单节点 id 跨层唯一、重复成员拒绝、BOM 与完整替换/失效/到期状态机见 docs/protocol.md 与 deskfeed-check。",
+  "description": "DeskFeed 只跟一个端点打交道：GET 取回一份完整快照，POST 把用户点中的菜单指令送回。未知字段在各层都被忽略；已知字段非法、必填缺失、版本不支持、id 重复或超出容量边界时整份拒绝，不做部分接纳。Schema 只能表达字段类型、state 枚举、条目数、menus 的结构（含 keepOpen 只允许叶子）与 expiresAtMs 的数值范围；UTF-8 字节上限（id 128 / label 256 / value 1024 / detail 16384 / command 1024）、正文 1 MiB、JSON 嵌套深度 32、id 唯一、菜单层级深度 3 与节点总数 128、菜单节点 id 跨层唯一、重复成员拒绝、BOM 与完整替换/失效/到期状态机见 docs/protocol.md 与 deskfeed-check。",
   "type": "object",
   "required": ["version", "items"],
   "additionalProperties": true,
@@ -12,6 +12,7 @@
       "type": "object",
       "required": ["id", "label", "children"],
       "additionalProperties": true,
+      "not": { "required": ["keepOpen"] },
       "properties": {
         "id": {
           "description": "非空字符串，UTF-8 解码后不超过 128 字节；在同一份快照的所有菜单节点里唯一。",
@@ -57,6 +58,10 @@
           "description": "可选布尔值，只允许出现在叶子上；true 时在菜单项旁显示 √。省略即 false。",
           "type": "boolean"
         },
+        "keepOpen": {
+          "description": "可选布尔值，只允许出现在叶子上；true 表示点中该叶子后请消费端保持菜单打开。省略即 false；分组与菜单根带它整份拒绝。",
+          "type": "boolean"
+        },
         "enabled": {
           "description": "可选布尔值，叶子与分组都可以带；false 时置灰、不可点击。省略即 true。",
           "type": "boolean"
@@ -71,12 +76,18 @@
       },
       "oneOf": [
         {
-          "description": "分组：必须带 children，且不能带 command 或 checked。",
+          "description": "分组：必须带 children，且不能带 command、checked 或 keepOpen。",
           "required": ["children"],
-          "not": { "anyOf": [{ "required": ["command"] }, { "required": ["checked"] }] }
+          "not": {
+            "anyOf": [
+              { "required": ["command"] },
+              { "required": ["checked"] },
+              { "required": ["keepOpen"] }
+            ]
+          }
         },
         {
-          "description": "叶子：必须带 command，不能带 children。",
+          "description": "叶子：必须带 command，不能带 children；keepOpen 可选。",
           "required": ["command"],
           "not": { "required": ["children"] }
         }

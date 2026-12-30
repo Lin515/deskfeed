@@ -20,7 +20,7 @@
 //       u32 child_count
 //       id / label 的 UTF-8 字节（按上面的顺序，无填充）
 //       每个节点一条（前序遍历，父在子前，长度字段先于文本，与条目同一套约定）：
-//         u32 flags           （bit0 √、bit1 表示 enabled）
+//         u32 flags           （bit0 √、bit1 表示 enabled、bit2 表示 keepOpen）
 //         u32 id_bytes
 //         u32 label_bytes
 //         u32 command_bytes   （分组为 0）
@@ -37,6 +37,10 @@
 //
 // 解码端逐项做边界检查：长度超过协议上限、枚举越界、游标越过 payload_bytes 都整帧拒绝。
 // 这一层只处理字节，不碰共享内存，所以可以在普通用例里离线测。
+//
+// keepOpen 复用 v3 节点 flags 里原先未使用的 bit2：布局与版本号都不变，新读端读到旧帧
+// （没有 bit2）时得到 keepOpen=false；旧读端遇到 bit2 会按未知 flags 拒绝整帧，不会把
+// 它误读成别的含义。
 
 namespace deskfeed {
 namespace {
@@ -169,8 +173,8 @@ struct Cursor {
 // 线上只承载形状与文本，不加任何语义。编码与解码都按协议容量边界拒绝越界，并且都强制
 // “分组与叶子二选一”这一条形状规则——读端拿到的每个节点要么带子项、要么带指令。
 
-std::uint32_t menu_node_flags(bool checked, bool enabled) {
-    return (checked ? 1u : 0u) | (enabled ? 2u : 0u);
+std::uint32_t menu_node_flags(bool checked, bool enabled, bool keep_open) {
+    return (checked ? 1u : 0u) | (enabled ? 2u : 0u) | (keep_open ? 4u : 0u);
 }
 
 bool menu_text_valid(std::string const& text, std::size_t limit, bool required) {
@@ -180,12 +184,12 @@ bool menu_text_valid(std::string const& text, std::size_t limit, bool required) 
     return !required || !text.empty();
 }
 
-// 分组（有子项）不能带指令与 √；叶子（有指令）不能带子项；两个都不带同样不合法。
-bool menu_node_shape_valid(bool has_children, bool has_command, bool checked) {
+// 分组（有子项）不能带指令、√ 或 keepOpen；叶子（有指令）不能带子项；两个都不带同样不合法。
+bool menu_node_shape_valid(bool has_children, bool has_command, bool checked, bool keep_open) {
     if (has_children == has_command) {
         return false;
     }
-    return !(has_children && checked);
+    return !(has_children && (checked || keep_open));
 }
 
 bool encode_menu_node(MenuNode const& node, std::size_t depth, std::size_t& node_budget,
@@ -193,7 +197,8 @@ bool encode_menu_node(MenuNode const& node, std::size_t depth, std::size_t& node
     if (depth > kMaxMenuDepth || node_budget == 0) {
         return false;
     }
-    if (!menu_node_shape_valid(!node.children.empty(), !node.command.empty(), node.checked)) {
+    if (!menu_node_shape_valid(!node.children.empty(), !node.command.empty(), node.checked,
+                               node.keep_open)) {
         return false;
     }
     if (!menu_text_valid(node.id, kMaxIdBytes, true) ||
@@ -205,7 +210,7 @@ bool encode_menu_node(MenuNode const& node, std::size_t depth, std::size_t& node
     --node_budget;
     // 与条目那一节同一套约定：先写这一条的全部长度字段，再写文本。分组与叶子的区别只在
     // command_bytes / child_count 的取值上，读端不需要回溯。
-    put_u32(out, menu_node_flags(node.checked, node.enabled));
+    put_u32(out, menu_node_flags(node.checked, node.enabled, node.keep_open));
     put_u32(out, static_cast<std::uint32_t>(node.id.size()));
     put_u32(out, static_cast<std::uint32_t>(node.label.size()));
     put_u32(out, static_cast<std::uint32_t>(node.command.size()));
@@ -257,7 +262,7 @@ bool decode_menu_node(Cursor& cursor, std::size_t depth, std::size_t& node_budge
         !cursor.read_u32(command_bytes) || !cursor.read_u32(child_count)) {
         return false;
     }
-    if (flags > 3u || child_count > kMaxMenuChildren) {
+    if (flags > 7u || child_count > kMaxMenuChildren) {
         return false;
     }
     if (!cursor.read_text(id_bytes, kMaxIdBytes, out.id) || out.id.empty()) {
@@ -271,8 +276,10 @@ bool decode_menu_node(Cursor& cursor, std::size_t depth, std::size_t& node_budge
     }
     out.checked = (flags & 1u) != 0;
     out.enabled = (flags & 2u) != 0;
+    out.keep_open = (flags & 4u) != 0;
     --node_budget;
-    if (!menu_node_shape_valid(child_count != 0, !out.command.empty(), out.checked)) {
+    if (!menu_node_shape_valid(child_count != 0, !out.command.empty(), out.checked,
+                               out.keep_open)) {
         return false;
     }
     out.children.reserve(child_count);

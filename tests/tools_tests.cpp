@@ -882,7 +882,7 @@ void run_frame_cases() {
     // v3 生产端菜单：往返带回 √ / 置灰与指令；没有菜单与空表同形。
     {
         Frame with_menu = frame_with_states();
-        MenuNode leaf{"gpt-a", "主号", "Switch GPT a", true, true, {}};
+        MenuNode leaf{"gpt-a", "主号", "Switch GPT a", true, true, {}, true};
         MenuNode off{"gpt-b", "备用号", "Switch GPT b", false, false, {}};
         with_menu.menus.push_back(Menu{"gpt", "切换 GPT 账号", {leaf, off}});
         std::vector<unsigned char> menu_payload;
@@ -898,6 +898,8 @@ void run_frame_cases() {
         check_eq(menu_back.menus[0].children[0].command, std::string("Switch GPT a"),
                  "frame/decode-menu command");
         check(menu_back.menus[0].children[0].checked, "frame/decode-menu checked");
+        check(menu_back.menus[0].children[0].keep_open, "frame/decode-menu keepOpen");
+        check(!menu_back.menus[0].children[1].keep_open, "frame/decode-menu keepOpen default");
         check(!menu_back.menus[0].children[1].enabled, "frame/decode-menu disabled");
         check_eq(menu_back.items.size(), static_cast<std::size_t>(3), "frame/decode-menu items");
     }
@@ -910,12 +912,14 @@ void run_frame_cases() {
     view.reason = "timed out";
     view.items.push_back(ViewItem{"cpu", "CPU", "54C", ItemState::Ok, "sampled"});
     view.menus.push_back(
-        Menu{"gpt", "切换 GPT 账号", {MenuNode{"gpt-a", "主号", "Switch GPT a", true, true, {}}}});
+        Menu{"gpt", "切换 GPT 账号",
+             {MenuNode{"gpt-a", "主号", "Switch GPT a", true, true, {}, true}}});
     Frame const mapped = frame_from_view(view);
     check_eq(mapped.items.size(), static_cast<std::size_t>(1), "frame/from-view items");
     check_eq(mapped.menus.size(), static_cast<std::size_t>(1), "frame/from-view menus");
     check_eq(mapped.menus[0].children[0].command, std::string("Switch GPT a"),
              "frame/from-view menu command");
+    check(mapped.menus[0].children[0].keep_open, "frame/from-view menu keepOpen");
     check_eq(static_cast<int>(mapped.failure), static_cast<int>(FailureKind::Timeout),
              "frame/from-view failure");
     check(mapped.alarm, "frame/from-view alarm");

@@ -53,6 +53,7 @@ struct MenuNode {
     bool checked = false;              // 只在叶子上有意义
     bool enabled = true;               // false 时置灰、不可点击（分组置灰则整棵子菜单不可达）
     std::vector<MenuNode> children;    // 分组：非空；叶子：空
+    bool keep_open = false;            // 只允许叶子：点中后请消费端保持菜单打开；缺省 false
 };
 
 // 一棵生产端菜单：消费端菜单里的一个顶层子菜单，标题与内容都由生产端给。

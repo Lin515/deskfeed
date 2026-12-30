@@ -7,6 +7,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <deque>
 #include <exception>
 #include <mutex>
 #include <string>
@@ -15,6 +16,16 @@
 
 namespace deskfeed::payload {
 namespace {
+
+// 任务栏线程到工作线程的**初始交接队列**上限。满了丢最旧的一条（保留最新的意图），并在锁外
+// 显式记日志；这里不重试、不把失败发送放回队列。与主进程的 pending_menu_commands_ 同一上限。
+constexpr std::size_t kMaxPendingMenuCommands = 8;
+
+struct MenuCommand {
+    std::wstring menu_id;
+    std::wstring node_id;
+    std::wstring command;
+};
 
 // `g_scope` 与线程句柄都由它保护：工作线程在发请求时读 g_scope，而 start/stop 会写它。
 std::mutex g_mutex;
@@ -28,8 +39,8 @@ std::atomic<bool> g_pending_show{false};
 std::atomic<bool> g_pending_screens_ready{false};
 // 与 g_scope 同一把锁：post_screens 写、工作线程取走。
 std::vector<std::wstring> g_pending_screens;
-// 生产端菜单点击：只保留最新一条（连点时中间那些丢掉），与 g_scope 同一把锁。
-std::vector<std::wstring> g_pending_menu_command;
+// 生产端菜单点击：按点击顺序排队，逐条发送；与 g_scope 同一把锁。
+std::deque<MenuCommand> g_pending_menu_commands;
 std::atomic<bool> g_pending_menu_ready{false};
 std::atomic<bool> g_running{false};
 #ifdef DESKFEED_PAYLOAD_PROBE_BUILD
@@ -74,13 +85,11 @@ void send_screens(std::wstring const& scope, std::vector<std::wstring> const& sc
     }
 }
 
-void send_menu_command(std::wstring const& scope, std::vector<std::wstring> const& entry) {
+void send_menu_command(std::wstring const& scope, MenuCommand const& entry) {
     try {
-        if (entry.size() != 3) {
-            return;
-        }
         std::string error;
-        if (control_request_menu_command(scope, entry[0], entry[1], entry[2], 1500, error)) {
+        if (control_request_menu_command(scope, entry.menu_id, entry.node_id, entry.command, 1500,
+                                         error)) {
             log_line(L"producer menu command handed to the master");
         } else {
             log_format(L"producer menu command was not delivered: %S", error.c_str());
@@ -95,6 +104,9 @@ DWORD WINAPI worker_entry(LPVOID) {
     // 线程入口就是未处理异常 = explorer 终止。
     try {
         for (;;) {
+            if (g_quit.load()) {
+                break;
+            }
             ::WaitForSingleObject(g_wake, INFINITE);
             if (g_quit.load()) {
                 break;
@@ -109,9 +121,8 @@ DWORD WINAPI worker_entry(LPVOID) {
             // 作用域在锁里拷一份：发送期间 start/stop 可能改写 g_scope。
             std::wstring scope;
             std::vector<std::wstring> screens;
-            std::vector<std::wstring> menu_command;
+            std::deque<MenuCommand> menu_commands;
             bool send_screens_now = false;
-            bool send_menu_now = false;
             {
                 std::lock_guard<std::mutex> guard(g_mutex);
                 scope = g_scope;
@@ -121,23 +132,38 @@ DWORD WINAPI worker_entry(LPVOID) {
                     send_screens_now = true;
                 }
                 if (g_pending_menu_ready.exchange(false)) {
-                    menu_command = g_pending_menu_command;
-                    g_pending_menu_command.clear();
-                    send_menu_now = true;
+                    menu_commands.swap(g_pending_menu_commands);
                 }
             }
-            // 合并后的两类请求各发一次；发送期间的重复请求会落在标志位上，下一轮再发。
+            // 刷新、显窗与屏幕配置仍各自合并；菜单点击按队列逐条发，不在这一侧重试。
+            // 每一步发送前后都检查退出标志：收尾最多只等当前已经进入的那一次发送，不把队列
+            // 里剩下的条目逐个等超时。
+            if (g_quit.load()) {
+                break;
+            }
             if (g_pending_refresh.exchange(false)) {
                 send_refresh(scope);
+            }
+            if (g_quit.load()) {
+                break;
             }
             if (g_pending_show.exchange(false)) {
                 send_show_widget(scope);
             }
+            if (g_quit.load()) {
+                break;
+            }
             if (send_screens_now) {
                 send_screens(scope, screens);
             }
-            if (send_menu_now) {
-                send_menu_command(scope, menu_command);
+            for (MenuCommand const& entry : menu_commands) {
+                if (g_quit.load()) {
+                    break;
+                }
+                send_menu_command(scope, entry);
+            }
+            if (g_quit.load()) {
+                break;
             }
         }
     } catch (...) {
@@ -172,7 +198,7 @@ bool action_worker_start(std::wstring const& scope, std::wstring& error) {
     g_pending_show.store(false);
     g_pending_screens_ready.store(false);
     g_pending_screens.clear();
-    g_pending_menu_command.clear();
+    g_pending_menu_commands.clear();
     g_pending_menu_ready.store(false);
     g_thread = ::CreateThread(nullptr, 0, worker_entry, nullptr, 0, &g_thread_id);
     if (g_thread == nullptr) {
@@ -216,16 +242,28 @@ void action_worker_post_screens(std::vector<std::wstring> screens) {
 
 void action_worker_post_menu_command(std::wstring menu_id, std::wstring node_id,
                                      std::wstring command) {
-    std::lock_guard<std::mutex> guard(g_mutex);
-    if (g_thread == nullptr || g_quit.load()) {
-        return;
+    bool overflow = false;
+    {
+        std::lock_guard<std::mutex> guard(g_mutex);
+        if (g_thread == nullptr || g_quit.load()) {
+            return;
+        }
+        if (g_pending_menu_commands.size() >= kMaxPendingMenuCommands) {
+            g_pending_menu_commands.pop_front();
+            overflow = true;
+        }
+        g_pending_menu_commands.push_back(
+            MenuCommand{std::move(menu_id), std::move(node_id), std::move(command)});
+        g_pending_menu_ready.store(true);
+        ::SetEvent(g_wake);
     }
-    g_pending_menu_command.clear();
-    g_pending_menu_command.push_back(std::move(menu_id));
-    g_pending_menu_command.push_back(std::move(node_id));
-    g_pending_menu_command.push_back(std::move(command));
-    g_pending_menu_ready.store(true);
-    ::SetEvent(g_wake);
+    if (overflow) {
+        try {
+            log_format(L"menu command queue overflow: capacity %zu, dropped oldest pending command",
+                       kMaxPendingMenuCommands);
+        } catch (...) {
+        }
+    }
 }
 
 bool action_worker_stop(unsigned timeout_ms) {
@@ -261,6 +299,8 @@ bool action_worker_stop(unsigned timeout_ms) {
         g_scope.clear();
         g_pending_screens.clear();
         g_pending_screens_ready.store(false);
+        g_pending_menu_commands.clear();
+        g_pending_menu_ready.store(false);
     }
     log_line(L"action worker stopped");
     return true;

@@ -191,6 +191,9 @@ bool parse_menu_node(JsonValue const& element, std::string const& prefix, std::s
         if (element.member("checked") != nullptr) {
             return fail_node(ValidationKind::MenuShape, prefix + " 是分组，不能带 checked");
         }
+        if (element.member("keepOpen") != nullptr) {
+            return fail_node(ValidationKind::MenuShape, prefix + " 是分组，不能带 keepOpen");
+        }
         if (!children->is_array()) {
             return fail_node(ValidationKind::MenuShape, prefix + ".children 必须是数组");
         }
@@ -241,6 +244,13 @@ bool parse_menu_node(JsonValue const& element, std::string const& prefix, std::s
         return fail_node(kind, prefix + "." + message);
     }
     node.checked = checked_present && checked;
+
+    bool keep_open_present = false;
+    bool keep_open = false;
+    if (!optional_bool(element, "keepOpen", &keep_open_present, &keep_open, &kind, &message)) {
+        return fail_node(kind, prefix + "." + message);
+    }
+    node.keep_open = keep_open_present && keep_open;
 
     out = std::move(node);
     return true;
@@ -498,6 +508,9 @@ ValidationResult snapshot_validate(std::string_view body, Snapshot& out) {
             }
             if (element.member("checked") != nullptr) {
                 return fail(ValidationKind::MenuShape, prefix + " 是菜单根，不能带 checked");
+            }
+            if (element.member("keepOpen") != nullptr) {
+                return fail(ValidationKind::MenuShape, prefix + " 是菜单根，不能带 keepOpen");
             }
 
             JsonValue const* children = element.member("children");

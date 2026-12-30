@@ -169,8 +169,8 @@ std::string json_escape(std::string const& text) {
 
 std::string quote(std::string const& text) { return "\"" + json_escape(text) + "\""; }
 
-// 菜单树：整棵原样输出（id / label / command / checked / enabled / children），便于离线核对
-// 生产端到底下发了什么。检查器不解释语义，只做搬运。
+// 菜单树：整棵原样输出（id / label / command / checked / enabled / keepOpen / children），
+// 便于离线核对生产端到底下发了什么。检查器不解释语义，只做搬运。
 void append_menu_nodes(std::string& out, std::vector<MenuNode> const& nodes) {
     out += "[";
     for (std::size_t index = 0; index < nodes.size(); ++index) {
@@ -186,6 +186,8 @@ void append_menu_nodes(std::string& out, std::vector<MenuNode> const& nodes) {
         out += node.checked ? "true" : "false";
         out += ",\"enabled\":";
         out += node.enabled ? "true" : "false";
+        out += ",\"keepOpen\":";
+        out += node.keep_open ? "true" : "false";
         out += ",\"children\":";
         append_menu_nodes(out, node.children);
         out += "}";

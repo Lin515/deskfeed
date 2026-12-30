@@ -7,6 +7,7 @@
 #include "payload/reg_hook.h"
 #include "payload/xaml_tap.h"
 #include "platform/log.h"
+#include "platform/producer_menu.h"
 #include "platform/screens.h"
 #include "platform/win32_util.h"
 
@@ -660,30 +661,24 @@ std::mutex g_menu_mutex;
 // `reap_menu_threads_locked` 确认它真的退出——收尾要拿它证明线程已退出，不能只看
 // `g_menu_running`（那只表示“菜单关了”，线程可能还没返回）。
 std::vector<HANDLE> g_menu_threads;
-DWORD g_menu_thread_id = 0;
 HWND g_menu_owner = nullptr;
 bool g_menu_running = false;
+bool g_menu_stopping = false;
+// 收尾除了等菜单线程，还必须撤掉指向负载代码的窗口类。注册期间禁止卸载负载。
+HINSTANCE g_menu_class_module = nullptr;
 
 constexpr wchar_t kMenuOwnerClass[] = L"DeskFeedReadingMenuOwner";
+constexpr UINT kMenuUpdate = WM_APP + 1;
+constexpr UINT kMenuCancel = WM_APP + 2;
 constexpr unsigned kMenuRefreshId = 1;
 constexpr unsigned kMenuShowWidgetId = 2;
 constexpr unsigned kMenuScreenBase = 100;
-// 生产端菜单叶子的命令号从 10000 起，按每次弹出时的展开顺序编号（与 g_active_producer_entries
-// 对齐）。这里只是窗口内部编号，不经过任何协议。
+// 生产端菜单叶子的窗口内部编号从 10000 起，不经过任何协议。
 constexpr unsigned kMenuProducerBase = 10000;
 
 // 当前这次弹出用的屏幕快照（由 start_menu 从 g_menu_model 复制）。菜单线程与收菜单都只通过
 // g_menu_mutex 访问它。
 std::vector<MenuScreenEntry> g_active_menu_entries;
-// 当前这次弹出用的生产端菜单（同样在 start_menu 里复制一份）。
-std::vector<deskfeed::Menu> g_active_menu_menus;
-// 一个生产端叶子：命令号（kMenuProducerBase + 下标）→ 点中时要交回主进程的三样东西。
-struct ProducerMenuEntry {
-    std::wstring menu_id;
-    std::wstring node_id;
-    std::wstring command;
-};
-std::vector<ProducerMenuEntry> g_active_producer_entries;
 
 DWORD WINAPI menu_thread_entry(LPVOID parameter);
 
@@ -699,247 +694,201 @@ void reap_menu_threads_locked() {
     }
 }
 
-// 生产端文本是纯文本：`&` 在 Win32 菜单里是助记符前缀，必须写成 `&&` 才能原样显示。
-std::wstring menu_label(std::string const& utf8) {
-    std::wstring const text = to_wide(utf8);
-    std::wstring escaped;
-    escaped.reserve(text.size());
-    for (wchar_t const character : text) {
-        if (character == L'&') {
-            escaped.push_back(L'&');
-        }
-        escaped.push_back(character);
-    }
-    return escaped;
+void on_producer_menu_command(void*, std::wstring const& menu_id,
+                              std::wstring const& node_id, std::wstring const& command) {
+    log_format(L"menu: producer item <%s/%s> chosen", menu_id.c_str(), node_id.c_str());
+    action_worker_post_menu_command(menu_id, node_id, command);
 }
 
-// 递归铺一棵生产端菜单：分组展开成子菜单，叶子记下（根 id、节点 id、指令）并分配命令号。
-// 调用方必须持有 g_menu_mutex（只在菜单线程里跑）。
-void append_producer_node(HMENU parent, deskfeed::MenuNode const& node,
-                          std::wstring const& menu_id) {
-    if (!node.children.empty()) {
-        HMENU const submenu = ::CreatePopupMenu();
-        if (submenu == nullptr) {
-            return;
-        }
-        for (deskfeed::MenuNode const& child : node.children) {
-            append_producer_node(submenu, child, menu_id);
-        }
-        UINT const flags = MF_POPUP | (node.enabled ? 0u : static_cast<UINT>(MF_GRAYED));
-        ::AppendMenuW(parent, flags, reinterpret_cast<UINT_PTR>(submenu),
-                      menu_label(node.label).c_str());
-        return;
+LRESULT CALLBACK menu_owner_proc(HWND owner, UINT message, WPARAM wparam, LPARAM lparam) {
+    switch (message) {
+        case WM_MENUSELECT:
+            ProducerMenu::on_select(owner, wparam, lparam);
+            return 0;
+        case kMenuUpdate:
+            try {
+                auto* menu = reinterpret_cast<ProducerMenu*>(::GetWindowLongPtrW(owner, GWLP_USERDATA));
+                if (menu != nullptr) {
+                    std::lock_guard<std::mutex> guard(g_menu_model_mutex);
+                    menu->refresh(g_menu_producer_menus);
+                }
+            } catch (...) {
+                // 系统窗口过程不能把 C++ 异常带回 Explorer。
+            }
+            return 0;
+        case kMenuCancel:
+            // 从属主线程结束整个菜单循环（ESC 可能只关闭当前子菜单）。
+            ::EndMenu();
+            return 0;
+        default:
+            return ::DefWindowProcW(owner, message, wparam, lparam);
     }
-    unsigned const command =
-        kMenuProducerBase + static_cast<unsigned>(g_active_producer_entries.size());
-    UINT flags = MF_STRING;
-    if (node.checked) {
-        flags |= MF_CHECKED;
-    }
-    if (!node.enabled) {
-        flags |= MF_GRAYED;
-    }
-    ::AppendMenuW(parent, flags, command, menu_label(node.label).c_str());
-    ProducerMenuEntry entry;
-    entry.menu_id = menu_id;
-    entry.node_id = to_wide(node.id);
-    entry.command = to_wide(node.command);
-    g_active_producer_entries.push_back(std::move(entry));
 }
 
 void start_menu(int x, int y) {
     std::vector<MenuScreenEntry> entries;
-    std::vector<deskfeed::Menu> producer_menus;
     {
         std::lock_guard<std::mutex> guard(g_menu_model_mutex);
         entries = g_menu_model;
-        producer_menus = g_menu_producer_menus;
     }
     std::lock_guard<std::mutex> guard(g_menu_mutex);
     reap_menu_threads_locked();
     // 只按“菜单是否开着”合并。这里**不能**再看线程句柄非空：上一轮菜单线程结束后句柄在收尾前
     // 仍然留着，按句柄判断会让菜单只能打开一次。
-    if (g_menu_running) {
+    if (g_menu_running || g_menu_stopping) {
         return;
     }
     g_menu_running = true;
     g_active_menu_entries = std::move(entries);
-    g_active_menu_menus = std::move(producer_menus);
-    g_active_producer_entries.clear();
     HANDLE const thread = ::CreateThread(
         nullptr, 0, menu_thread_entry,
         reinterpret_cast<LPVOID>(static_cast<INT_PTR>((static_cast<long long>(y) << 32) |
                                                      static_cast<unsigned>(x))),
-        0, &g_menu_thread_id);
+        0, nullptr);
     if (thread == nullptr) {
         g_menu_running = false;
         g_active_menu_entries.clear();
-        g_active_menu_menus.clear();
-        g_active_producer_entries.clear();
         log_format(L"cannot start the menu thread: %s", last_error_text().c_str());
         return;
     }
     g_menu_threads.push_back(thread);
 }
 
-DWORD WINAPI menu_thread_entry(LPVOID parameter) {
-    auto const packed = static_cast<long long>(reinterpret_cast<INT_PTR>(parameter));
-    int const x = static_cast<int>(static_cast<unsigned>(packed & 0xFFFFFFFF));
-    int const y = static_cast<int>(packed >> 32);
-
+bool ensure_menu_class_locked() {
+    if (g_menu_class_module != nullptr) {
+        return true;
+    }
+    HMODULE module = nullptr;
+    if (!::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                             GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                             reinterpret_cast<LPCWSTR>(&g_menu_class_module), &module)) {
+        return false;
+    }
     WNDCLASSEXW window_class{};
     window_class.cbSize = sizeof(window_class);
-    window_class.lpfnWndProc = ::DefWindowProcW;
-    window_class.hInstance = ::GetModuleHandleW(nullptr);
+    window_class.lpfnWndProc = &menu_owner_proc;
+    window_class.hInstance = module;
     window_class.lpszClassName = kMenuOwnerClass;
-    ::RegisterClassExW(&window_class);
+    if (::RegisterClassExW(&window_class) == 0) {
+        return false;
+    }
+    g_menu_class_module = module;
+    return true;
+}
 
-    // 属主窗口必须由**这条线程自己**创建：跨线程的属主会让 TrackPopupMenu 立刻以
-    // ERROR_INVALID_PARAMETER(87) 失败。
-    HWND const owner = ::CreateWindowExW(WS_EX_TOOLWINDOW, kMenuOwnerClass, L"DeskFeed", WS_POPUP,
-                                         x, y, 1, 1, nullptr, nullptr,
-                                         ::GetModuleHandleW(nullptr), nullptr);
+void run_taskbar_menu(HWND owner, HMENU menu, POINT position, ProducerMenu& producer_menu) {
+    ::AppendMenuW(menu, MF_STRING, kMenuRefreshId, L"立即刷新读数");
+    ::AppendMenuW(menu, MF_STRING, kMenuShowWidgetId, L"打开桌面悬浮窗");
+    // 两项之后：分隔线 + 生产端菜单（多个根按快照顺序）。没有菜单时连分隔线一起不出现。
+    std::vector<Menu> menus;
+    {
+        std::lock_guard<std::mutex> guard(g_menu_model_mutex);
+        menus = g_menu_producer_menus;
+    }
+    if (!menus.empty()) {
+        ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        producer_menu.append(menu, menus, kMenuProducerBase);
+    }
+    auto const& entries = g_active_menu_entries;
+    if (!entries.empty()) {
+        ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        for (std::size_t index = 0; index < entries.size(); ++index) {
+            MenuScreenEntry const& entry = entries[index];
+            UINT const flags = MF_STRING | (entry.checked ? static_cast<UINT>(MF_CHECKED) : 0u);
+            ::AppendMenuW(menu, flags, kMenuScreenBase + static_cast<unsigned>(index),
+                          entry.label.c_str());
+        }
+    }
+    {
+        std::lock_guard<std::mutex> guard(g_menu_mutex);
+        if (g_menu_stopping) {
+            return;
+        }
+    }
+    ::SetForegroundWindow(owner);
+    log_format(L"menu: opened at %ld,%ld with %zu screen entry/entries", position.x, position.y,
+               entries.size());
+    UINT const chosen = producer_menu.track(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, position, owner,
+                                            &on_producer_menu_command, nullptr);
+    log_format(L"menu: closed (chosen=%u)", chosen);
+    // 官方 pattern：SetForegroundWindow(owner) → TrackPopupMenu → PostMessage(owner, WM_NULL)。
+    ::PostMessageW(owner, WM_NULL, 0, 0);
+    if (chosen == kMenuRefreshId) {
+        action_worker_post_refresh();
+    } else if (chosen == kMenuShowWidgetId) {
+        action_worker_post_show_widget();
+    } else if (chosen >= kMenuProducerBase) {
+        producer_menu.activate(chosen, &on_producer_menu_command, nullptr);
+    } else if (chosen >= kMenuScreenBase && chosen - kMenuScreenBase < entries.size()) {
+        // 只改启用集合：翻转被点的屏幕，随后发送完整的启用集合。
+        std::size_t const selected = chosen - kMenuScreenBase;
+        std::vector<std::wstring> screens;
+        for (std::size_t index = 0; index < entries.size(); ++index) {
+            if (entries[index].checked != (index == selected)) {
+                screens.push_back(entries[index].id);
+            }
+        }
+        action_worker_post_screens(std::move(screens));
+    }
+}
+
+DWORD WINAPI menu_thread_entry(LPVOID parameter) {
+    auto const packed = static_cast<long long>(reinterpret_cast<INT_PTR>(parameter));
+    POINT const position{static_cast<LONG>(static_cast<unsigned>(packed & 0xFFFFFFFF)),
+                         static_cast<LONG>(packed >> 32)};
+    HINSTANCE module = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(g_menu_mutex);
+        if (!g_menu_stopping && ensure_menu_class_locked()) {
+            module = g_menu_class_module;
+        }
+    }
+    // 属主必须由菜单线程创建，否则 TrackPopupMenu 会报 ERROR_INVALID_PARAMETER(87)。
+    HWND const owner = module == nullptr ? nullptr : ::CreateWindowExW(
+        WS_EX_TOOLWINDOW, kMenuOwnerClass, L"DeskFeed", WS_POPUP, position.x, position.y, 1, 1,
+        nullptr, nullptr, module, nullptr);
     if (owner != nullptr) {
-        {
-            std::lock_guard<std::mutex> guard(g_menu_mutex);
-            g_menu_owner = owner;
-        }
-        HMENU const menu = ::CreatePopupMenu();
-        ::AppendMenuW(menu, MF_STRING, kMenuRefreshId, L"立即刷新读数");
-        ::AppendMenuW(menu, MF_STRING, kMenuShowWidgetId, L"打开桌面悬浮窗");
-        // 两项之后：分隔线 + 生产端菜单（多个根按快照顺序）。没有菜单时连分隔线一起不出现。
-        if (!g_active_menu_menus.empty()) {
-            ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-            for (deskfeed::Menu const& producer : g_active_menu_menus) {
-                HMENU const submenu = ::CreatePopupMenu();
-                if (submenu == nullptr) {
-                    continue;
-                }
-                std::wstring const menu_id = to_wide(producer.id);
-                for (deskfeed::MenuNode const& node : producer.children) {
-                    append_producer_node(submenu, node, menu_id);
-                }
-                ::AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(submenu),
-                              menu_label(producer.label).c_str());
+        if (HMENU const menu = ::CreatePopupMenu()) {
+            ProducerMenu producer_menu;
+            ::SetWindowLongPtrW(owner, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&producer_menu));
+            {
+                std::lock_guard<std::mutex> guard(g_menu_mutex);
+                g_menu_owner = owner;
             }
-        }
-        std::vector<MenuScreenEntry> const entries = g_active_menu_entries;
-        if (!entries.empty()) {
-            ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-            for (std::size_t index = 0; index < entries.size(); ++index) {
-                MenuScreenEntry const& entry = entries[index];
-                UINT const flags =
-                    MF_STRING | (entry.checked ? static_cast<UINT>(MF_CHECKED) : 0u);
-                ::AppendMenuW(menu, flags, kMenuScreenBase + static_cast<unsigned>(index),
-                              entry.label.c_str());
+            try {
+                run_taskbar_menu(owner, menu, position, producer_menu);
+            } catch (...) {
+                // 在 Explorer 内，局部失败也必须走销毁与线程退休。
             }
-        }
-        ::SetForegroundWindow(owner);
-        log_format(L"menu: opened at %d,%d with %zu screen entry/entries", x, y, entries.size());
-        UINT const chosen = ::TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, owner,
-                                             nullptr);
-        log_format(L"menu: closed (chosen=%u)", chosen);
-        // 官方 pattern：SetForegroundWindow(owner) → TrackPopupMenu → PostMessage(owner, WM_NULL)。
-        // 最后这一下是让菜单真的收干净（否则它会留着"最后一次菜单"的状态影响下一次弹出）。
-        ::PostMessageW(owner, WM_NULL, 0, 0);
-        ::DestroyMenu(menu);
-        if (chosen == kMenuRefreshId) {
-            action_worker_post_refresh();
-        } else if (chosen == kMenuShowWidgetId) {
-            action_worker_post_show_widget();
-        } else if (chosen >= kMenuProducerBase &&
-                   static_cast<std::size_t>(chosen - kMenuProducerBase) <
-                       g_active_producer_entries.size()) {
-            // 生产端菜单的一个叶子：只把三样东西交给主进程，由它 POST 出去。
-            std::size_t const index = static_cast<std::size_t>(chosen - kMenuProducerBase);
-            ProducerMenuEntry const& entry = g_active_producer_entries[index];
-            log_format(L"menu: producer item <%s/%s> chosen", entry.menu_id.c_str(),
-                       entry.node_id.c_str());
-            action_worker_post_menu_command(entry.menu_id, entry.node_id, entry.command);
-        } else if (chosen >= kMenuScreenBase &&
-                   chosen - kMenuScreenBase < entries.size()) {
-            // 菜单只改**启用集合**：把所有条目的当前勾复制一份，翻转被点的那一项，整份发给主进程。
-            // 不可用但仍勾着的条目会因此被取消；不可用且未勾的条目本来就不在快照里。
-            std::size_t const selected = chosen - kMenuScreenBase;
-            std::vector<std::wstring> screens;
-            for (std::size_t index = 0; index < entries.size(); ++index) {
-                bool checked = entries[index].checked;
-                if (index == selected) {
-                    checked = !checked;
-                }
-                if (checked) {
-                    screens.push_back(entries[index].id);
-                }
+            {
+                std::lock_guard<std::mutex> guard(g_menu_mutex);
+                g_menu_owner = nullptr;
             }
-            action_worker_post_screens(std::move(screens));
+            ::SetWindowLongPtrW(owner, GWLP_USERDATA, 0);
+            ::DestroyMenu(menu);
         }
         ::DestroyWindow(owner);
-    } else {
-        log_format(L"cannot create the menu owner window: %s", last_error_text().c_str());
     }
 
     {
         std::lock_guard<std::mutex> guard(g_menu_mutex);
-        g_menu_owner = nullptr;
         g_menu_running = false;
         g_active_menu_entries.clear();
-        g_active_menu_menus.clear();
-        g_active_producer_entries.clear();
     }
     return 0;
 }
 
-// 只找**本进程**、而且属于那个菜单线程的弹出菜单窗口。`FindWindowW(L"#32768")` 会拿到桌面上
-// 任意一个进程的菜单：打空自己的还算轻，把别人正开着的右键菜单关掉就是跨进程副作用。
-struct MenuSearch {
-    DWORD process_id = 0;
-    DWORD thread_id = 0;
-    HWND found = nullptr;
-};
-
-BOOL CALLBACK find_own_menu_window(HWND window, LPARAM param) {
-    auto* search = reinterpret_cast<MenuSearch*>(param);
-    DWORD owner_pid = 0;
-    DWORD const owner_thread = ::GetWindowThreadProcessId(window, &owner_pid);
-    if (owner_pid != search->process_id) {
-        return TRUE;
-    }
-    if (search->thread_id != 0 && owner_thread != search->thread_id) {
-        return TRUE;
-    }
-    search->found = window;
-    return FALSE;  // 找到了，停
-}
-
-// 收菜单：先把本进程的弹出菜单窗口用 ESC 请走，再等**所有**菜单线程句柄。返回 false = 还有
+// 收菜单：请自己的窗口结束模态循环，再等**所有**菜单线程句柄。返回 false = 还有
 // 线程没退出，调用方必须保留模块（只看“菜单关了”不算收尾证明）。
 bool close_menu(unsigned timeout_ms) {
     std::vector<HANDLE> threads;
-    HWND owner = nullptr;
-    DWORD menu_thread_id = 0;
     {
         std::lock_guard<std::mutex> guard(g_menu_mutex);
         reap_menu_threads_locked();
         threads = g_menu_threads;
-        owner = g_menu_owner;
-        menu_thread_id = g_menu_thread_id;
-    }
-    if (threads.empty()) {
-        return true;
-    }
-    if (owner != nullptr) {
-        // 菜单是负载自己线程上的模态 TrackPopupMenu：它只认键盘/点击，认不了窗口消息。所以找到
-        // **属于本进程、且属于那个菜单线程**的 Win32 弹出菜单窗口（类名 #32768）并给它 ESC；
-        // 找不到就退回 owner 的 WM_CANCELMODE（那条本来就是我们自己的窗口）。
-        MenuSearch search;
-        search.process_id = ::GetCurrentProcessId();
-        search.thread_id = menu_thread_id;
-        ::EnumWindows(&find_own_menu_window, reinterpret_cast<LPARAM>(&search));
-        if (search.found != nullptr) {
-            ::PostMessageW(search.found, WM_KEYDOWN, VK_ESCAPE, 0);
-            ::PostMessageW(search.found, WM_KEYUP, VK_ESCAPE, 0);
-        } else {
-            ::PostMessageW(owner, WM_CANCELMODE, 0, 0);
+        g_menu_stopping = true;
+        if (g_menu_owner != nullptr) {
+            ::PostMessageW(g_menu_owner, kMenuCancel, 0, 0);
         }
     }
     unsigned long long const deadline = ::GetTickCount64() + timeout_ms;
@@ -955,9 +904,12 @@ bool close_menu(unsigned timeout_ms) {
     {
         std::lock_guard<std::mutex> guard(g_menu_mutex);
         reap_menu_threads_locked();
-        // 收尾期间用户又开了一次菜单：句柄还在，不能把“正在开着”抹掉。
-        if (g_menu_threads.empty()) {
-            g_menu_running = false;
+        if (g_menu_class_module != nullptr) {
+            if (!::UnregisterClassW(kMenuOwnerClass, g_menu_class_module)) {
+                log_format(L"cannot retire the menu owner class (error %lu)", ::GetLastError());
+                return false;
+            }
+            g_menu_class_module = nullptr;
         }
     }
     return true;
@@ -1966,6 +1918,10 @@ bool taskbar_xaml_watch(std::wstring& error) {
 
 bool taskbar_xaml_attach(std::wstring const& scope, std::wstring& error) {
     (void)scope;
+    {
+        std::lock_guard<std::mutex> guard(g_menu_mutex);
+        g_menu_stopping = false;
+    }
     hook_post_set_executor(&execute_hook_action, nullptr);
 
     // composition 规避必须在真正连接诊断之前装好：XAML 读完之后会缓存那个结论，装晚了就没用。
@@ -2068,8 +2024,14 @@ void taskbar_xaml_set_screen_config(bool configured, std::vector<std::wstring> c
 }
 
 void taskbar_xaml_set_menus(std::vector<deskfeed::Menu> const& menus) {
-    std::lock_guard<std::mutex> guard(g_menu_model_mutex);
-    g_menu_producer_menus = menus;
+    {
+        std::lock_guard<std::mutex> guard(g_menu_model_mutex);
+        g_menu_producer_menus = menus;
+    }
+    std::lock_guard<std::mutex> guard(g_menu_mutex);
+    if (g_menu_owner != nullptr) {
+        ::PostMessageW(g_menu_owner, kMenuUpdate, 0, 0);
+    }
 }
 
 bool taskbar_xaml_detach(unsigned timeout_ms, std::wstring& detail) {
@@ -2079,7 +2041,7 @@ bool taskbar_xaml_detach(unsigned timeout_ms, std::wstring& detail) {
     // 还在"。线程没退出就是没退休。
     if (!close_menu(timeout_ms)) {
         safe = false;
-        detail = L"菜单线程没有在期限内退出";
+        detail = L"菜单线程或属主窗口类未退休";
     }
 
     // 第二步：每块任务栏上摘块并销毁悬停窗口。所有目标共享同一条任务栏线程（create_targets 已经

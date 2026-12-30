@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -63,8 +64,10 @@ constexpr long long kCommandTimeoutMs = 5000;
 // 只比 `menus` 的**结构**，变了就停——消费端仍然不知道哪一项是状态量。
 constexpr int kCommandRefetchAttempts = 3;
 constexpr long long kCommandRefetchDelayMs = 1200;
-// 任务栏菜单连点时待发队列的上限：满了丢最旧的（保留最新的意图）。
+// 任务栏控制通道的菜单点击初始交接队列上限：满了丢最旧的一条并显式记日志（不合并不同点击）。
 constexpr std::size_t kMaxPendingMenuCommands = 8;
+// 指令回传一次只发一条；在飞之外最多再交接这么多条不同的用户点击，满了丢最旧并记日志。
+constexpr std::size_t kMaxPendingCommands = 8;
 // 悬浮窗自己的窗口类名基础部分（与隔离实例的 scope 一起由 scoped_name 展开，见
 // platform/paths.h）。控制窗口用 DeskFeedControl，这里的窗口只有主进程自己用。
 constexpr wchar_t kWidgetWindowClassBase[] = L"DeskFeedWidget";
@@ -471,10 +474,12 @@ DWORD WINAPI command_thread_entry(void* parameter) {
     return 0;
 }
 
-// 菜单“结构”比较：只看 id 与父子层级。label / checked / enabled / command 一概不比——
-// 消费端不知道哪一项是状态量，补取窗口只需要知道“生产端已经换过菜单了没有”。
+// 菜单“结构”比较：只看 id、父子层级与叶子上的 keepOpen。label / checked / enabled / command
+// 一概不比——消费端不知道哪一项是状态量，补取窗口只需要知道“生产端已经换过菜单了没有”，
+// 但 keepOpen 会改变点击后的菜单行为，属于需要让补取窗口停下来的结构变化。
 bool menu_nodes_structurally_equal(MenuNode const& left, MenuNode const& right) {
-    if (left.id != right.id || left.children.size() != right.children.size()) {
+    if (left.id != right.id || left.keep_open != right.keep_open ||
+        left.children.size() != right.children.size()) {
         return false;
     }
     for (std::size_t index = 0; index < left.children.size(); ++index) {
@@ -638,7 +643,10 @@ private:
     // 路径只有主进程知道（隔离实例的目录不同），窗口不碰磁盘。
     void on_widget_open_log();
     // 生产端菜单被点中：指令原样 POST 回同一份地址（悬浮窗/托盘菜单与任务栏请求都汇到
-    // 这里）。不解释语义、不加工文本、日志里也不遮蔽。同时最多一条在飞，连点只保留最后一条。
+    // 这里）。不解释语义、不加工文本、日志里也不遮蔽。同时最多一条在飞；连点进入有界
+    // 初始交接队列、按顺序逐条发，满了丢最旧并记日志；失败不重试。
+    void drop_pending_commands(wchar_t const* reason);
+    void drop_pending_menu_commands(wchar_t const* reason);
     void submit_command(std::string const& command);
     void start_command_send();
     void on_command_done();
@@ -717,10 +725,12 @@ private:
         HANDLE thread = nullptr;
         std::shared_ptr<std::atomic<bool>> abort;
         std::shared_ptr<CommandSlot> slot;
+        std::uint64_t source_generation = 0;
     };
     std::vector<CommandSend> command_sends_;
-    // “连点合并”：正在发的时候又点了一条，就只记住最后那一条，发完再发它。
-    std::string pending_command_;
+    // 指令回传的初始交接队列：按点击顺序保存独立点击，一次只发一条；失败不重试、不放回队列。
+    // 满了丢最旧的一条并显式记日志。
+    std::deque<std::string> pending_commands_;
     bool command_send_active_ = false;
     int command_refetch_left_ = 0;
     long long command_refetch_due_ms_ = 0;
@@ -836,6 +846,7 @@ Master::~Master() {
         }
     }
     command_sends_.clear();
+    pending_commands_.clear();
     outcomes_->stop_accepting();  // 停止接受新结果；队列本身由 shared_ptr 活到最后一个线程结束
     outcomes_.reset();
 }
@@ -1063,59 +1074,98 @@ void Master::publish_display_outputs(bool force) {
 
 // ---------- 指令回传：把点中的菜单项送回去 ----------
 //
-// 指令是**用户意图**，不是必须送达的状态（docs/http.md 的「指令回传」）：失败不重试、不排队、
-// 只记本机日志，也不把读数或菜单改成错误态。成功之后才进入短窗口补取。
+// 指令是**用户意图**，不是必须送达的状态（docs/http.md 的「指令回传」）：不同点击进入有界
+// 初始交接队列按序逐条发；失败不重试、不回队，只记本机日志，也不把读数或菜单改成错误态。
+// 成功之后才进入短窗口补取。
+
+void Master::drop_pending_commands(wchar_t const* reason) {
+    if (pending_commands_.empty()) {
+        return;
+    }
+    std::size_t const dropped = pending_commands_.size();
+    pending_commands_.clear();
+    log_format(L"command: %s；丢弃 %zu 条待发指令", reason, dropped);
+}
+
+void Master::drop_pending_menu_commands(wchar_t const* reason) {
+    std::vector<std::vector<std::string>> dropped;
+    {
+        std::lock_guard<std::mutex> guard(pending_menu_commands_mutex_);
+        dropped.swap(pending_menu_commands_);
+    }
+    if (dropped.empty()) {
+        return;
+    }
+    log_format(L"control: %s；丢弃 %zu 条待入队菜单指令", reason, dropped.size());
+}
 
 void Master::submit_command(std::string const& command) {
     // 基线取“点击那一刻”的菜单结构：补取只需要知道生产端有没有换过菜单。
     command_refetch_baseline_ = health_.snapshot().menus;
-    if (command_send_active_) {
-        pending_command_ = command;
-        log_line(L"command: 上一条指令还没发完，只记住最后这一条（连续点击合并）");
-        return;
-    }
-    pending_command_ = command;
-    start_command_send();
-}
-
-void Master::start_command_send() {
-    if (pending_command_.empty()) {
+    if (closing_ || quit_requested_) {
+        log_line(L"command: 实例已在退出流程，丢弃点击的指令");
         return;
     }
     if (!configured_ || url_.empty()) {
         log_line(L"command: 没有配置地址，指令不发送");
-        pending_command_.clear();
         return;
     }
-    std::string body = std::move(pending_command_);
-    pending_command_.clear();
-
-    CommandSend send;
-    send.abort = std::make_shared<std::atomic<bool>>(false);
-    send.slot = std::make_shared<CommandSlot>();
-    auto* context = new CommandSendContext();
-    context->url = url_;
-    context->body = body;
-    context->limits = HttpLimits{kMaxBodyBytes, kMaxRedirects, kCommandTimeoutMs};
-    context->abort = send.abort;
-    context->slot = send.slot;
-    context->notify = server_.window();
-
-    HANDLE const thread = ::CreateThread(nullptr, 0, &command_thread_entry, context, 0, nullptr);
-    if (thread == nullptr) {
-        delete context;
-        log_format(L"command: 创建回传线程失败：%s", last_error_text().c_str());
-        return;  // 不重试、不排队
+    if (pending_commands_.size() >= kMaxPendingCommands) {
+        pending_commands_.pop_front();
+        log_format(L"command: 待发指令队列溢出（容量 %zu），丢弃最旧的一条",
+                   kMaxPendingCommands);
     }
-    send.thread = thread;
-    command_sends_.push_back(std::move(send));
-    command_send_active_ = true;
-    // 指令正文原样记录（不遮蔽）：判断“什么算敏感”是生产端的事，日志层不做这个决定。
-    log_format(L"command: 发出指令（%zu 字节，地址 %s）：%s", body.size(), redact(url_).c_str(),
-               wide_from_utf8(body).c_str());
+    pending_commands_.push_back(command);
+    if (command_send_active_) {
+        return;
+    }
+    start_command_send();
+}
+
+void Master::start_command_send() {
+    while (!pending_commands_.empty()) {
+        if (closing_ || quit_requested_) {
+            drop_pending_commands(L"实例正在退出");
+            return;
+        }
+        if (!configured_ || url_.empty()) {
+            drop_pending_commands(L"没有配置地址");
+            return;
+        }
+        std::string body = std::move(pending_commands_.front());
+        pending_commands_.pop_front();
+
+        CommandSend send;
+        send.abort = std::make_shared<std::atomic<bool>>(false);
+        send.slot = std::make_shared<CommandSlot>();
+        send.source_generation = source_generation_;
+        auto* context = new CommandSendContext();
+        context->url = url_;
+        context->body = body;
+        context->limits = HttpLimits{kMaxBodyBytes, kMaxRedirects, kCommandTimeoutMs};
+        context->abort = send.abort;
+        context->slot = send.slot;
+        context->notify = server_.window();
+
+        HANDLE const thread =
+            ::CreateThread(nullptr, 0, &command_thread_entry, context, 0, nullptr);
+        if (thread == nullptr) {
+            delete context;
+            log_format(L"command: 创建回传线程失败：%s", last_error_text().c_str());
+            continue;  // 这一条不重试；下一条独立点击各自再试一次
+        }
+        send.thread = thread;
+        command_sends_.push_back(std::move(send));
+        command_send_active_ = true;
+        // 指令正文原样记录（不遮蔽）：判断“什么算敏感”是生产端的事，日志层不做这个决定。
+        log_format(L"command: 发出指令（%zu 字节，地址 %s）：%s", body.size(), redact(url_).c_str(),
+                   wide_from_utf8(body).c_str());
+        return;
+    }
 }
 
 void Master::on_command_done() {
+    bool erased = false;
     for (auto it = command_sends_.begin(); it != command_sends_.end();) {
         bool done = false;
         HttpResult result;
@@ -1132,19 +1182,27 @@ void Master::on_command_done() {
             ::CloseHandle(it->thread);
             it->thread = nullptr;
         }
+        std::uint64_t const send_generation = it->source_generation;
         it = command_sends_.erase(it);
-        command_send_active_ = false;
+        erased = true;
         if (result.ok) {
-            log_format(L"command: 生产端接受了指令（HTTP %ld）", result.status);
-            schedule_command_refetch(monotonic_ms());
+            if (send_generation == source_generation_) {
+                log_format(L"command: 生产端接受了指令（HTTP %ld）", result.status);
+                schedule_command_refetch(monotonic_ms());
+            } else {
+                log_line(L"command: 旧数据源的指令回传已完成，忽略结果且不触发补取");
+            }
         } else {
             log_format(L"command: 指令没有送达（%s）：%s",
                        wide_from_utf8(http_failure_name(result.failure)).c_str(),
                        wide_from_utf8(result.error).c_str());
         }
     }
-    // 连点合并：发完这一条再来一条待发的。
-    if (!command_send_active_ && !pending_command_.empty()) {
+    if (erased) {
+        command_send_active_ = !command_sends_.empty();
+    }
+    // 一次只发一条：当前在途结束后再取队首；退出/换源等门禁在 start_command_send 里再核。
+    if (!command_send_active_ && !pending_commands_.empty()) {
         start_command_send();
     }
 }
@@ -1577,13 +1635,19 @@ ControlReply Master::on_control(ControlRequest const& request) {
             }
             entry.push_back(utf8);
         }
+        bool overflow = false;
         {
             std::lock_guard<std::mutex> guard(pending_menu_commands_mutex_);
             if (pending_menu_commands_.size() >= kMaxPendingMenuCommands) {
-                // 连点合并：丢掉最旧的一条，保留最新的意图。
+                // 有界初始交接：满了丢最旧的一条（保留最新的意图），并记录溢出日志。
                 pending_menu_commands_.erase(pending_menu_commands_.begin());
+                overflow = true;
             }
             pending_menu_commands_.push_back(std::move(entry));
+        }
+        if (overflow) {
+            log_format(L"control: 菜单指令队列溢出（容量 %zu），丢弃最旧的一条",
+                       kMaxPendingMenuCommands);
         }
         if (!::PostMessageW(server_.window(), kMsgMenuCommand, 0, 0)) {
             log_line(L"control: 菜单指令入队后唤醒失败");
@@ -1731,8 +1795,21 @@ ControlReply Master::apply_command(Command const& command, std::uint32_t sender_
     }
 
     if (url_changed) {
-        // 换源：清空旧源缓存、丢弃旧源在途响应，并立刻取新源。
+        // 换源：清空旧源缓存、取消旧源在途取数与回传、丢弃待发点击，并立刻取新源。
         cancel_active_job();
+        drop_pending_commands(L"数据源地址已切换");
+        drop_pending_menu_commands(L"数据源地址已切换");
+        command_refetch_left_ = 0;
+        command_refetch_job_ = 0;
+        if (!command_sends_.empty()) {
+            log_format(L"command: 数据源地址已切换，取消 %zu 条在途指令回传",
+                       command_sends_.size());
+            for (CommandSend& send : command_sends_) {
+                if (send.abort) {
+                    send.abort->store(true);
+                }
+            }
+        }
         ++source_generation_;
         url_ = command.url;
         configured_ = true;
@@ -1926,6 +2003,8 @@ void Master::consume_quit(std::uint64_t wanted) {
     }
     closing_ = true;
     quit_requested_ = true;
+    drop_pending_commands(L"实例准备退出");
+    drop_pending_menu_commands(L"实例准备退出");
     // 悬浮窗的右键菜单用 TrackPopupMenu 在本线程上开了一个**嵌套模态循环**；主循环在它返回
     // 之前跑不到 quit_requested_ 的判定处。EndMenu 结束的是**调用线程的**活动菜单——也就是我们
     // 自己那个窗口的菜单；没有活动菜单时它是无操作（返回值在这里不代表任何语义，所以不据此下结论）。
@@ -1952,6 +2031,8 @@ void Master::drain_pending_quits(long long now) {
 
 void Master::shutdown() {
     log_line(L"deskfeed: shutting down");
+    drop_pending_commands(L"实例正在关闭");
+    drop_pending_menu_commands(L"实例正在关闭");
     // 心跳先停：收尾过程中再触发一次 pump 只会往一条正在拆的路径上加事。
     server_.stop_heartbeat();
     // 取消是真的：HTTP 层每隔约 50 ms 看一次取消标志，并会关掉在途的请求句柄，

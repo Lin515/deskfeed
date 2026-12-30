@@ -386,8 +386,9 @@ TEST(snapshot_expiry_field) {
 TEST(snapshot_accepts_menus) {
     Snapshot const snapshot = must_accept(body_with_menus(
         "[{\"id\":\"gpt\",\"label\":\"切换 GPT 账号\",\"children\":["
-        "{\"id\":\"a1\",\"label\":\"主号\",\"command\":\"Switch GPT acc_1\",\"checked\":true},"
-        "{\"id\":\"a2\",\"label\":\"备用号\",\"command\":\"Switch GPT acc_2\"},"
+        "{\"id\":\"a1\",\"label\":\"主号\",\"command\":\"Switch GPT acc_1\",\"checked\":true,"
+        "\"keepOpen\":true},"
+        "{\"id\":\"a2\",\"label\":\"备用号\",\"command\":\"Switch GPT acc_2\",\"keepOpen\":false},"
         "{\"id\":\"more\",\"label\":\"更多\",\"enabled\":false,\"children\":["
         "{\"id\":\"a3\",\"label\":\"小号\",\"command\":\"Switch GPT acc_3\"}]}]}]"));
     CHECK_EQ(snapshot.menus.size(), 1u);
@@ -398,12 +399,16 @@ TEST(snapshot_accepts_menus) {
     // 叶子：指令原样保留，√ 照收到的样子记。
     CHECK(menu.children[0].command == "Switch GPT acc_1");
     CHECK(menu.children[0].checked);
+    CHECK(menu.children[0].keep_open);
     CHECK(!menu.children[1].checked);
     CHECK(menu.children[1].enabled);
+    CHECK(!menu.children[1].keep_open);
     // 分组：没有指令、有子项，enabled 可以是 false。
     CHECK(menu.children[2].command.empty());
     CHECK(!menu.children[2].enabled);
+    CHECK(!menu.children[2].keep_open);
     CHECK_EQ(menu.children[2].children.size(), 1u);
+    CHECK(!menu.children[2].children[0].keep_open);
 
     // 没有 menus 字段的快照照旧合法；空的 menus 数组与"没有这个字段"等价。
     CHECK(must_accept(body_with("[]")).menus.empty());
@@ -450,6 +455,35 @@ TEST(snapshot_menu_shape_rules) {
     CHECK(must_reject(body_with_menus(
               "[{\"id\":\"m\",\"label\":\"L\",\"children\":["
               "{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\",\"checked\":null}]}]")) ==
+          ValidationKind::FieldType);
+    // keepOpen 只允许出现在叶子上：根与分组带（true 或 false）都拒绝；叶子类型不对也拒绝。
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"m\",\"label\":\"L\",\"keepOpen\":true,\"children\":["
+              "{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\"}]}]")) == ValidationKind::MenuShape);
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"m\",\"label\":\"L\",\"keepOpen\":false,\"children\":["
+              "{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\"}]}]")) == ValidationKind::MenuShape);
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"m\",\"label\":\"L\",\"children\":["
+              "{\"id\":\"g\",\"label\":\"G\",\"keepOpen\":true,\"children\":["
+              "{\"id\":\"o\",\"label\":\"O\",\"command\":\"D\"}]}]}]")) ==
+          ValidationKind::MenuShape);
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"m\",\"label\":\"L\",\"children\":["
+              "{\"id\":\"g\",\"label\":\"G\",\"keepOpen\":false,\"children\":["
+              "{\"id\":\"o\",\"label\":\"O\",\"command\":\"D\"}]}]}]")) ==
+          ValidationKind::MenuShape);
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"m\",\"label\":\"L\",\"children\":["
+              "{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\",\"keepOpen\":null}]}]")) ==
+          ValidationKind::FieldType);
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"m\",\"label\":\"L\",\"children\":["
+              "{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\",\"keepOpen\":\"true\"}]}]")) ==
+          ValidationKind::FieldType);
+    CHECK(must_reject(body_with_menus(
+              "[{\"id\":\"m\",\"label\":\"L\",\"children\":["
+              "{\"id\":\"n\",\"label\":\"N\",\"command\":\"C\",\"keepOpen\":1}]}]")) ==
           ValidationKind::FieldType);
 }
 
@@ -1574,7 +1608,8 @@ TEST(frame_roundtrip_preserves_menus) {
     Menu root;
     root.id = "gpt-accounts";
     root.label = "切换 GPT 账号";
-    root.children.push_back(MenuNode{"gpt-acc-1", "主号", "Switch GPT acc-1", true, true, {}});
+    root.children.push_back(
+        MenuNode{"gpt-acc-1", "主号", "Switch GPT acc-1", true, true, {}, true});
     root.children.push_back(MenuNode{"gpt-acc-2", "备用号（额度用完）", "Switch GPT acc-2", false,
                                      false, {}});
     MenuNode more;
@@ -1599,13 +1634,16 @@ TEST(frame_roundtrip_preserves_menus) {
     CHECK_EQ(menu.children[0].command, std::string("Switch GPT acc-1"));
     CHECK(menu.children[0].checked);
     CHECK(menu.children[0].enabled);
+    CHECK(menu.children[0].keep_open);
     CHECK_EQ(menu.children[1].label, std::string("备用号（额度用完）"));
     CHECK(!menu.children[1].checked);
     CHECK(!menu.children[1].enabled);
+    CHECK(!menu.children[1].keep_open);
     CHECK_EQ(menu.children[1].command, std::string("Switch GPT acc-2"));
     // 分组：没有指令、没有 √，子项照旧带回。
     CHECK_EQ(menu.children[2].label, std::string("更多"));
     CHECK_EQ(menu.children[2].command, std::string());
+    CHECK(!menu.children[2].keep_open);
     CHECK_EQ(menu.children[2].children.size(), static_cast<std::size_t>(1));
     CHECK_EQ(menu.children[2].children[0].command, std::string("Switch GPT acc-3"));
     // 读数与菜单互不影响。
@@ -1725,11 +1763,19 @@ TEST(frame_menu_limits_and_shape_rejections) {
     put_menu_header(bad, "m", "M", 0);
     CHECK(!frame_decode(bad.data(), bad.size(), out));
 
-    // 节点 flags 只有 bit0/bit1。
+    // 节点 flags 只有 bit0/bit1/bit2（√、置灰、keepOpen）。
     bad = prefix();
     put_u32_le(bad, 1);  // menu_count
     put_menu_header(bad, "m", "M", 1);
-    put_node(bad, 4, "n", "N", "cmd", 0);
+    put_node(bad, 8, "n", "N", "cmd", 0);
+    CHECK(!frame_decode(bad.data(), bad.size(), out));
+
+    // 分组不能带 keepOpen（bit2）。
+    bad = prefix();
+    put_u32_le(bad, 1);  // menu_count
+    put_menu_header(bad, "m", "M", 1);
+    put_node(bad, 6, "g", "G", "", 1);
+    put_node(bad, 2, "n", "N", "cmd", 0);
     CHECK(!frame_decode(bad.data(), bad.size(), out));
 
     // 同一个节点既带指令又带子项。
@@ -1764,6 +1810,65 @@ TEST(frame_menu_limits_and_shape_rejections) {
     }
     CHECK(frame_decode(bad.data(), bad.size(), out));
     CHECK_EQ(out.menus.size(), kMaxMenus);
+}
+
+TEST(frame_accepts_old_v3_menu_frame_and_new_keep_open_flag) {
+    auto prefix = []() {
+        std::vector<unsigned char> bytes;
+        put_u32_le(bytes, 0);  // item_count
+        put_u32_le(bytes, 1);  // kind = content
+        put_u32_le(bytes, 0);  // alarm
+        put_u32_le(bytes, 0);  // failure
+        put_u32_le(bytes, 0);  // reason_bytes
+        put_u32_le(bytes, 0);  // screens_configured
+        put_u32_le(bytes, 0);  // screen_count
+        return bytes;
+    };
+    auto put_menu_header = [](std::vector<unsigned char>& bytes, std::string const& id,
+                              std::string const& label, std::uint32_t child_count) {
+        put_u32_le(bytes, static_cast<std::uint32_t>(id.size()));
+        put_u32_le(bytes, static_cast<std::uint32_t>(label.size()));
+        put_u32_le(bytes, child_count);
+        bytes.insert(bytes.end(), id.begin(), id.end());
+        bytes.insert(bytes.end(), label.begin(), label.end());
+    };
+    auto put_node = [](std::vector<unsigned char>& bytes, std::uint32_t flags,
+                       std::string const& id, std::string const& label,
+                       std::string const& command, std::uint32_t child_count) {
+        put_u32_le(bytes, flags);
+        put_u32_le(bytes, static_cast<std::uint32_t>(id.size()));
+        put_u32_le(bytes, static_cast<std::uint32_t>(label.size()));
+        put_u32_le(bytes, static_cast<std::uint32_t>(command.size()));
+        put_u32_le(bytes, child_count);
+        bytes.insert(bytes.end(), id.begin(), id.end());
+        bytes.insert(bytes.end(), label.begin(), label.end());
+        bytes.insert(bytes.end(), command.begin(), command.end());
+    };
+
+    // 旧 v3 帧只有 bit0/bit1：新读端必须照收，缺省 keepOpen=false。
+    std::vector<unsigned char> legacy = prefix();
+    put_u32_le(legacy, 1);  // menu_count
+    put_menu_header(legacy, "m", "M", 2);
+    put_node(legacy, 3, "old-checked", "Old", "cmd-1", 0);
+    put_node(legacy, 2, "old-plain", "Old 2", "cmd-2", 0);
+    Frame out;
+    CHECK(frame_decode(legacy.data(), legacy.size(), out));
+    CHECK_EQ(out.menus.size(), static_cast<std::size_t>(1));
+    CHECK_EQ(out.menus[0].children.size(), static_cast<std::size_t>(2));
+    CHECK(out.menus[0].children[0].checked);
+    CHECK(out.menus[0].children[0].enabled);
+    CHECK(!out.menus[0].children[0].keep_open);
+    CHECK(!out.menus[0].children[1].checked);
+    CHECK(!out.menus[0].children[1].keep_open);
+
+    // 新帧用 bit2 携带 keepOpen：叶子可带，解码后原样回来。
+    std::vector<unsigned char> current = prefix();
+    put_u32_le(current, 1);
+    put_menu_header(current, "m", "M", 1);
+    put_node(current, 6, "new-leaf", "New", "cmd-3", 0);
+    CHECK(frame_decode(current.data(), current.size(), out));
+    CHECK(out.menus[0].children[0].enabled);
+    CHECK(out.menus[0].children[0].keep_open);
 }
 
 TEST(display_mailbox_reports_missing_and_foreign_producers) {
@@ -2227,6 +2332,18 @@ public:
         std::lock_guard<std::mutex> guard(record_mutex_);
         return request_count_;
     }
+    std::vector<std::string> post_bodies() const {
+        std::lock_guard<std::mutex> guard(record_mutex_);
+        return post_bodies_;
+    }
+    void set_first_post_delay_ms(unsigned ms) {
+        std::lock_guard<std::mutex> guard(record_mutex_);
+        first_post_delay_ms_ = ms;
+    }
+    void set_first_post_fail(bool fail) {
+        std::lock_guard<std::mutex> guard(record_mutex_);
+        first_post_fail_ = fail;
+    }
 
     void stop() {
         stop_.store(true);
@@ -2251,6 +2368,9 @@ private:
     std::string last_body_;
     std::string last_content_type_;
     int request_count_ = 0;
+    std::vector<std::string> post_bodies_;
+    unsigned first_post_delay_ms_ = 0;
+    bool first_post_fail_ = false;
 
     static std::string ok_body() {
         return "{\"version\":1,\"items\":[{\"id\":\"cpu\",\"label\":\"CPU\",\"value\":\"54\\u2103\"}]}";
@@ -2360,6 +2480,7 @@ private:
                 body.append(buffer, static_cast<std::size_t>(got));
             }
         }
+        bool first_post = false;
         {
             std::lock_guard<std::mutex> guard(record_mutex_);
             last_method_ = wide_from_utf8(method);
@@ -2367,6 +2488,31 @@ private:
             last_body_ = body;
             last_content_type_ = content_type;
             ++request_count_;
+            if (method == "POST") {
+                first_post = post_bodies_.empty();
+                post_bodies_.push_back(body);
+            }
+        }
+        if (method == "POST" && first_post) {
+            unsigned delay_ms = 0;
+            bool fail = false;
+            {
+                std::lock_guard<std::mutex> guard(record_mutex_);
+                delay_ms = first_post_delay_ms_;
+                fail = first_post_fail_;
+            }
+            for (unsigned slept = 0; slept < delay_ms && !stop_.load();) {
+                unsigned const step = (std::min)(20u, delay_ms - slept);
+                ::Sleep(step);
+                slept += step;
+            }
+            if (fail) {
+                std::string const head =
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n"
+                    "Connection: close\r\n\r\n";
+                send_all(client, head);
+                return;
+            }
         }
 
         if (method == "POST" && path == "/cmd-accept") {
@@ -3355,6 +3501,35 @@ void cleanup_isolated_instance(std::wstring const& scope, std::wstring const& st
     }
 }
 
+std::string menu_click_body(int index) {
+    return "{\"version\":1,\"menu\":\"menu-root\",\"item\":\"node-" + std::to_string(index) +
+           "\",\"command\":\"click-" + std::to_string(index) + "\"}";
+}
+
+bool send_menu_click(HWND window, int index, std::string& error) {
+    ControlRequest request;
+    request.op = ControlOp::MenuCommand;
+    request.sender_pid = ::GetCurrentProcessId();
+    request.args = {L"menu-root", L"node-" + std::to_wstring(index),
+                    L"click-" + std::to_wstring(index)};
+    ControlReply reply = ControlReply::BadRequest;
+    if (!control_send_window(window, request, 3000, reply, error)) {
+        return false;
+    }
+    return reply == ControlReply::Accepted;
+}
+
+bool wait_for_post_bodies(LoopbackServer& server, std::size_t count, unsigned timeout_ms) {
+    long long const deadline = tick_ms() + timeout_ms;
+    while (tick_ms() < deadline) {
+        if (server.post_bodies().size() >= count) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return server.post_bodies().size() >= count;
+}
+
 }  // namespace
 
 TEST(check_report_json_accept_path_is_strict_json) {
@@ -3392,9 +3567,11 @@ TEST(check_report_json_carries_the_producer_menu_tree) {
     std::string const body =
         "{\"version\":1,\"items\":[{\"id\":\"a\",\"label\":\"A\",\"value\":\"V\"}],"
         "\"menus\":[{\"id\":\"gpt\",\"label\":\"切换 GPT 账号\",\"children\":["
-        "{\"id\":\"acc-1\",\"label\":\"主号\",\"command\":\"Switch acc-1\",\"checked\":true},"
+        "{\"id\":\"acc-1\",\"label\":\"主号\",\"command\":\"Switch acc-1\",\"checked\":true,"
+        "\"keepOpen\":true},"
         "{\"id\":\"more\",\"label\":\"更多\",\"children\":["
-        "{\"id\":\"acc-2\",\"label\":\"备用号\",\"command\":\"Switch acc-2\",\"enabled\":false}]}]}]}";
+        "{\"id\":\"acc-2\",\"label\":\"备用号\",\"command\":\"Switch acc-2\",\"enabled\":false,"
+        "\"keepOpen\":false}]}]}]}";
     CHECK(file.write(body, "menus.json", error));
 
     CheckRun run;
@@ -3421,11 +3598,17 @@ TEST(check_report_json_carries_the_producer_menu_tree) {
             deskfeed::JsonValue const* command = children->items[0].member("command");
             CHECK(command != nullptr && command->is_string() &&
                   command->text == "Switch acc-1");
+            deskfeed::JsonValue const* keep_open = children->items[0].member("keepOpen");
+            CHECK(keep_open != nullptr && keep_open->is_bool() && keep_open->boolean);
             deskfeed::JsonValue const* nested = children->items[1].member("children");
             CHECK(nested != nullptr && nested->items.size() == 1);
             if (nested != nullptr && nested->items.size() == 1) {
                 deskfeed::JsonValue const* enabled = nested->items[0].member("enabled");
                 CHECK(enabled != nullptr && enabled->is_bool() && !enabled->boolean);
+                deskfeed::JsonValue const* nested_keep_open =
+                    nested->items[0].member("keepOpen");
+                CHECK(nested_keep_open != nullptr && nested_keep_open->is_bool() &&
+                      !nested_keep_open->boolean);
             }
         }
     }
@@ -4604,6 +4787,171 @@ TEST(master_does_not_send_a_quit_it_cannot_confirm) {
     CHECK_EQ(confirmed.exit_code(), 0LL);
     CHECK(master.wait(15000));  // 实例真的退出了
 
+    cleanup_isolated_instance(scope, state_dir.path());
+}
+
+TEST(master_preserves_distinct_rapid_menu_clicks) {
+    // 指令回传一次只发一条，但连续点击是各自独立的用户意图：第一条失败不重试，其余点击
+    // 仍按点击顺序逐条送达；旧实现只保留最后一条，会在这里丢掉中间的点击。
+    LoopbackServer server;
+    std::string error;
+    CHECK(server.start(error));
+    server.set_first_post_delay_ms(600);
+    server.set_first_post_fail(true);
+
+    std::wstring const scope = L"cmdrapid-" + std::to_wstring(::GetCurrentProcessId()) + L"-" +
+                               std::to_wstring(++g_temp_file_counter);
+    TempDirectory state_dir;
+    CHECK(state_dir.create(error));
+    std::wstring const exe = master_executable_path();
+    ChildProcess master;
+    CHECK(master.start(exe,
+                       {L"--scope", scope, L"--state-dir", state_dir.path(), L"--headless",
+                        L"--url", server.url(L"/ok"), L"--poll-ms", L"30000", L"--retry-ms",
+                        L"10000", L"--timeout-ms", L"3000"},
+                       error));
+    CHECK(wait_for_control_window(scope, 10000));
+    std::wstring const class_name = scoped_name(kControlWindowClassBase, scope);
+    HWND const window = control_find_window(class_name);
+    CHECK(window != nullptr);
+    if (window != nullptr) {
+        constexpr int kClicks = 5;
+        CHECK(send_menu_click(window, 0, error));
+        CHECK(wait_for_post_bodies(server, 1, 5000));
+        for (int index = 1; index < kClicks; ++index) {
+            CHECK(send_menu_click(window, index, error));
+        }
+        CHECK(wait_for_post_bodies(server, kClicks, 8000));
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        std::vector<std::string> const bodies = server.post_bodies();
+        CHECK_EQ(bodies.size(), static_cast<std::size_t>(kClicks));
+        for (int index = 0;
+             index < kClicks && index < static_cast<int>(bodies.size()); ++index) {
+            CHECK_EQ(bodies[static_cast<std::size_t>(index)], menu_click_body(index));
+        }
+        check_log_marker(deskfeed_log_path(scope), L"指令没有送达", 5000);
+    }
+    ChildProcess quit;
+    CHECK(quit.start(exe, {L"--scope", scope, L"--quit"}, error));
+    CHECK(quit.wait(15000));
+    CHECK(master.wait(15000));
+    cleanup_isolated_instance(scope, state_dir.path());
+}
+
+TEST(master_bounds_and_logs_rapid_menu_clicks) {
+    // 初始交接队列有界：第一条在飞时再点 10 条，只保留最新的 8 条待发（最旧两条丢弃），
+    // 并按 FIFO 顺序逐条送达；溢出必须留下显式日志。
+    LoopbackServer server;
+    std::string error;
+    CHECK(server.start(error));
+    server.set_first_post_delay_ms(1500);
+
+    std::wstring const scope = L"cmdqueue-" + std::to_wstring(::GetCurrentProcessId()) + L"-" +
+                               std::to_wstring(++g_temp_file_counter);
+    TempDirectory state_dir;
+    CHECK(state_dir.create(error));
+    std::wstring const exe = master_executable_path();
+    ChildProcess master;
+    CHECK(master.start(exe,
+                       {L"--scope", scope, L"--state-dir", state_dir.path(), L"--headless",
+                        L"--url", server.url(L"/ok"), L"--poll-ms", L"30000", L"--retry-ms",
+                        L"10000", L"--timeout-ms", L"3000"},
+                       error));
+    CHECK(wait_for_control_window(scope, 10000));
+    std::wstring const class_name = scoped_name(kControlWindowClassBase, scope);
+    HWND const window = control_find_window(class_name);
+    CHECK(window != nullptr);
+    if (window != nullptr) {
+        constexpr std::size_t kCapacity = 8;
+        constexpr int kOverflowClicks = 10;
+        CHECK(send_menu_click(window, 0, error));
+        CHECK(wait_for_post_bodies(server, 1, 5000));
+        for (int index = 1; index <= kOverflowClicks; ++index) {
+            CHECK(send_menu_click(window, index, error));
+            // 给主循环时间把控制通道收到的点击排进 submit_command 的交接队列。
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        CHECK(wait_for_post_bodies(server, 1 + kCapacity, 8000));
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        std::vector<std::string> const bodies = server.post_bodies();
+        CHECK_EQ(bodies.size(), static_cast<std::size_t>(1 + kCapacity));
+        std::vector<std::string> expected;
+        expected.push_back(menu_click_body(0));
+        for (int index = 3; index <= kOverflowClicks; ++index) {
+            expected.push_back(menu_click_body(index));
+        }
+        CHECK(bodies == expected);
+        check_log_marker(deskfeed_log_path(scope), L"待发指令队列溢出", 5000);
+    }
+    ChildProcess quit;
+    CHECK(quit.start(exe, {L"--scope", scope, L"--quit"}, error));
+    CHECK(quit.wait(15000));
+    CHECK(master.wait(15000));
+    cleanup_isolated_instance(scope, state_dir.path());
+}
+
+TEST(master_rebinding_cancels_queued_menu_clicks) {
+    // 换源是硬门禁：旧源在途指令被取消，旧源待发点击被丢弃，不会串到新地址上；
+    // 换源后的新点击只发给新地址。
+    LoopbackServer old_server;
+    LoopbackServer new_server;
+    std::string error;
+    CHECK(old_server.start(error));
+    CHECK(new_server.start(error));
+    old_server.set_first_post_delay_ms(900);
+
+    std::wstring const scope = L"cmdrebind-" + std::to_wstring(::GetCurrentProcessId()) + L"-" +
+                               std::to_wstring(++g_temp_file_counter);
+    TempDirectory state_dir;
+    CHECK(state_dir.create(error));
+    std::wstring const exe = master_executable_path();
+    ChildProcess master;
+    CHECK(master.start(exe,
+                       {L"--scope", scope, L"--state-dir", state_dir.path(), L"--headless",
+                        L"--url", old_server.url(L"/ok"), L"--poll-ms", L"30000", L"--retry-ms",
+                        L"10000", L"--timeout-ms", L"3000"},
+                       error));
+    CHECK(wait_for_control_window(scope, 10000));
+    std::wstring const class_name = scoped_name(kControlWindowClassBase, scope);
+    HWND const window = control_find_window(class_name);
+    CHECK(window != nullptr);
+    if (window != nullptr) {
+        CHECK(send_menu_click(window, 0, error));
+        CHECK(wait_for_post_bodies(old_server, 1, 5000));
+        CHECK(send_menu_click(window, 1, error));
+        CHECK(send_menu_click(window, 2, error));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+        ControlRequest apply;
+        apply.op = ControlOp::Command;
+        apply.sender_pid = ::GetCurrentProcessId();
+        apply.args = {L"--url", new_server.url(L"/ok")};
+        ControlReply reply = ControlReply::BadRequest;
+        std::string apply_error;
+        CHECK(control_send_window(window, apply, 3000, reply, apply_error));
+        CHECK(reply == ControlReply::Accepted);
+        check_log_marker(deskfeed_log_path(scope),
+                         L"数据源地址已切换；丢弃 2 条待发指令", 5000);
+        check_log_marker(deskfeed_log_path(scope), L"取消 1 条在途指令回传", 5000);
+
+        CHECK(send_menu_click(window, 3, error));
+        CHECK(wait_for_post_bodies(new_server, 1, 6000));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        std::vector<std::string> const old_bodies = old_server.post_bodies();
+        std::vector<std::string> const new_bodies = new_server.post_bodies();
+        CHECK_EQ(old_bodies.size(), static_cast<std::size_t>(1));
+        CHECK_EQ(new_bodies.size(), static_cast<std::size_t>(1));
+        if (!old_bodies.empty()) {
+            CHECK_EQ(old_bodies[0], menu_click_body(0));
+        }
+        if (!new_bodies.empty()) {
+            CHECK_EQ(new_bodies[0], menu_click_body(3));
+        }
+    }
+    ChildProcess quit;
+    CHECK(quit.start(exe, {L"--scope", scope, L"--quit"}, error));
+    CHECK(quit.wait(15000));
+    CHECK(master.wait(15000));
     cleanup_isolated_instance(scope, state_dir.path());
 }
 

@@ -17,6 +17,7 @@
 //                                              （含 reload 的句柄零增长、hookevents 的无名钩子事件归还，
 //                                              以及 probtray 的 R5 托盘目标覆盖与失败关闭）
 #include "display/mailbox.h"
+#include "ipc/control_wire.h"
 #include "payload/action_worker.h"
 #include "payload/feed.h"
 #include "payload/guard_record.h"
@@ -25,6 +26,7 @@
 #include "payload/retire_gates.h"
 #include "payload/status_pod.h"
 #include "platform/log.h"
+#include "platform/paths.h"
 
 #include <windows.h>
 #include <tlhelp32.h>
@@ -34,6 +36,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -147,6 +150,279 @@ bool test_executor(void*, deskfeed::payload::HookAction action, std::wstring& er
     }
     (void)error;
     return true;
+}
+
+// ---------------------------------------------------------------- 动作工作线程菜单交接队列
+//
+// 用一个只属于本进程的隐藏窗口冒充控制通道接收端：动作工作线程走的是真实的
+// `control_request_menu_command` → `SendMessageTimeoutW` → `WM_COPYDATA` 路径，但这里不注入
+// explorer、不启动主进程、不联网。窗口过程按到达顺序保存原始控制载荷，交给用例逐字节核对。
+bool read_file(std::wstring const& path, std::vector<unsigned char>& bytes);
+
+struct FakeControlWindow {
+    std::wstring class_name;
+    HWND window = nullptr;
+    HANDLE thread = nullptr;
+    DWORD thread_id = 0;
+    HANDLE ready = nullptr;
+    HANDLE first_received = nullptr;
+    HANDLE release_first = nullptr;
+    std::mutex mutex;
+    std::vector<std::string> payloads;
+    std::atomic<bool> block_first{false};
+    std::atomic<unsigned> sleep_ms{0};
+};
+
+LRESULT CALLBACK fake_control_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lparam);
+        ::SetWindowLongPtrW(window, GWLP_USERDATA,
+                            reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        return TRUE;
+    }
+    auto* self = reinterpret_cast<FakeControlWindow*>(
+        ::GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (self == nullptr) {
+        return ::DefWindowProcW(window, message, wparam, lparam);
+    }
+    if (message == WM_COPYDATA) {
+        auto* data = reinterpret_cast<COPYDATASTRUCT*>(lparam);
+        if (data != nullptr && data->dwData == deskfeed::kControlMagic && data->lpData != nullptr) {
+            std::string payload(static_cast<char const*>(data->lpData), data->cbData);
+            bool first = false;
+            {
+                std::lock_guard<std::mutex> guard(self->mutex);
+                self->payloads.push_back(std::move(payload));
+                first = self->payloads.size() == 1;
+            }
+            if (first && self->first_received != nullptr) {
+                ::SetEvent(self->first_received);
+            }
+            if (first && self->block_first.load()) {
+                ::WaitForSingleObject(self->release_first, 15000);
+            }
+            if (unsigned const delay = self->sleep_ms.load(); delay != 0) {
+                ::Sleep(delay);
+            }
+        }
+        return static_cast<LRESULT>(deskfeed::ControlReply::Accepted);
+    }
+    return ::DefWindowProcW(window, message, wparam, lparam);
+}
+
+DWORD WINAPI fake_control_thread(LPVOID parameter) {
+    auto* self = static_cast<FakeControlWindow*>(parameter);
+    WNDCLASSEXW window_class{};
+    window_class.cbSize = sizeof(window_class);
+    window_class.lpfnWndProc = &fake_control_proc;
+    window_class.hInstance = ::GetModuleHandleW(nullptr);
+    window_class.lpszClassName = self->class_name.c_str();
+    bool const registered = ::RegisterClassExW(&window_class) != 0;
+    self->thread_id = ::GetCurrentThreadId();
+    if (registered) {
+        self->window = ::CreateWindowExW(0, self->class_name.c_str(),
+                                         L"deskfeed native test control", WS_POPUP, 0, 0, 1, 1,
+                                         nullptr, nullptr, window_class.hInstance, self);
+    }
+    if (self->ready != nullptr) {
+        ::SetEvent(self->ready);
+    }
+    if (self->window != nullptr) {
+        MSG message{};
+        while (::GetMessageW(&message, nullptr, 0, 0) > 0) {
+            ::TranslateMessage(&message);
+            ::DispatchMessageW(&message);
+        }
+        ::DestroyWindow(self->window);
+        self->window = nullptr;
+    }
+    if (registered) {
+        ::UnregisterClassW(self->class_name.c_str(), window_class.hInstance);
+    }
+    return 0;
+}
+
+bool start_fake_control(FakeControlWindow& fake, std::wstring const& scope) {
+    fake.class_name = deskfeed::scoped_name(deskfeed::kControlWindowClassBase, scope);
+    fake.ready = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    fake.first_received = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    fake.release_first = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (fake.ready == nullptr || fake.first_received == nullptr || fake.release_first == nullptr) {
+        return false;
+    }
+    fake.thread = ::CreateThread(nullptr, 0, &fake_control_thread, &fake, 0, nullptr);
+    if (fake.thread == nullptr) {
+        return false;
+    }
+    ::WaitForSingleObject(fake.ready, 5000);
+    return fake.window != nullptr;
+}
+
+void reset_fake_control(FakeControlWindow& fake) {
+    {
+        std::lock_guard<std::mutex> guard(fake.mutex);
+        fake.payloads.clear();
+    }
+    ::ResetEvent(fake.first_received);
+    ::ResetEvent(fake.release_first);
+    fake.block_first.store(false);
+    fake.sleep_ms.store(0);
+}
+
+void stop_fake_control(FakeControlWindow& fake) {
+    if (fake.thread != nullptr) {
+        ::PostThreadMessageW(fake.thread_id, WM_QUIT, 0, 0);
+        ::WaitForSingleObject(fake.thread, 5000);
+        ::CloseHandle(fake.thread);
+        fake.thread = nullptr;
+    }
+    for (HANDLE* handle : {&fake.ready, &fake.first_received, &fake.release_first}) {
+        if (*handle != nullptr) {
+            ::CloseHandle(*handle);
+            *handle = nullptr;
+        }
+    }
+}
+
+std::vector<std::string> fake_control_payloads(FakeControlWindow& fake) {
+    std::lock_guard<std::mutex> guard(fake.mutex);
+    return fake.payloads;
+}
+
+bool wait_for_fake_payloads(FakeControlWindow& fake, std::size_t count, unsigned timeout_ms) {
+    std::uint64_t const deadline = ::GetTickCount64() + timeout_ms;
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> guard(fake.mutex);
+            if (fake.payloads.size() >= count) {
+                return true;
+            }
+        }
+        if (::GetTickCount64() >= deadline) {
+            return false;
+        }
+        ::Sleep(5);
+    }
+}
+
+std::string menu_command_payload(std::wstring const& menu_id, std::wstring const& node_id,
+                                 std::wstring const& command) {
+    deskfeed::ControlRequest request;
+    request.op = deskfeed::ControlOp::MenuCommand;
+    request.sender_pid = ::GetCurrentProcessId();
+    request.args = {menu_id, node_id, command};
+    return deskfeed::control_encode(request);
+}
+
+void test_action_worker_menu_queue() {
+    if (!name_matches("menuqueue")) {
+        return;
+    }
+
+    FakeControlWindow fake;
+    std::wstring const scope = L"menuqueue";
+    check(start_fake_control(fake, scope), "menuqueue: fake control window starts");
+    if (fake.window == nullptr) {
+        stop_fake_control(fake);
+        return;
+    }
+
+    std::wstring error;
+
+    // 快速连续点击：旧实现只留最后一条。这里把第一发送拖慢，确保后续点击在第一条发送
+    // 进行中到达；工作线程必须按点击顺序逐条送达全部独立点击。
+    reset_fake_control(fake);
+    fake.sleep_ms.store(60);
+    check(deskfeed::payload::action_worker_start(scope, error),
+          "menuqueue: worker starts for the rapid-click case");
+    constexpr int kRapidClicks = 5;
+    for (int index = 0; index < kRapidClicks; ++index) {
+        deskfeed::payload::action_worker_post_menu_command(
+            L"menu-root", L"node-" + std::to_wstring(index),
+            L"command-" + std::to_wstring(index));
+    }
+    check(wait_for_fake_payloads(fake, kRapidClicks, 4000),
+          "menuqueue: every rapid click reaches the control window");
+    std::vector<std::string> got = fake_control_payloads(fake);
+    std::vector<std::string> expected;
+    for (int index = 0; index < kRapidClicks; ++index) {
+        expected.push_back(menu_command_payload(
+            L"menu-root", L"node-" + std::to_wstring(index), L"command-" + std::to_wstring(index)));
+    }
+    check(got == expected, "menuqueue: rapid clicks are preserved in click order");
+    check(deskfeed::payload::action_worker_stop(3000),
+          "menuqueue: worker retires after the rapid-click case");
+
+    // 溢出：容量 8（与主进程一致）。第一条被拖住时再排 10 条，最旧的 2 条应被丢掉，
+    // 队列里剩 3..10；溢出必须留下显式日志。
+    reset_fake_control(fake);
+    fake.block_first.store(true);
+    wchar_t temp_buffer[MAX_PATH]{};
+    DWORD const temp_length =
+        ::GetTempPathW(static_cast<DWORD>(std::size(temp_buffer)), temp_buffer);
+    std::wstring temp_dir(temp_buffer, temp_length);
+    if (!temp_dir.empty() && temp_dir.back() != L'\\') {
+        temp_dir += L'\\';
+    }
+    std::wstring const log_path = temp_dir + L"deskfeed-native-menuqueue-" +
+                                  std::to_wstring(::GetCurrentProcessId()) + L".log";
+    check(deskfeed::log_open(log_path, false), "menuqueue: overflow log can be opened");
+    check(deskfeed::payload::action_worker_start(scope, error),
+          "menuqueue: worker starts for the overflow case");
+    deskfeed::payload::action_worker_post_menu_command(L"menu-root", L"node-0", L"command-0");
+    check(::WaitForSingleObject(fake.first_received, 3000) == WAIT_OBJECT_0,
+          "menuqueue: the first send is in flight before overflow clicks are posted");
+    constexpr std::size_t kCapacity = 8;
+    constexpr std::size_t kOverflowClicks = kCapacity + 2;
+    for (std::size_t index = 1; index <= kOverflowClicks; ++index) {
+        deskfeed::payload::action_worker_post_menu_command(
+            L"menu-root", L"node-" + std::to_wstring(index),
+            L"command-" + std::to_wstring(index));
+    }
+    ::SetEvent(fake.release_first);
+    check(wait_for_fake_payloads(fake, 1 + kCapacity, 5000),
+          "menuqueue: the overflow queue drains its bounded remainder");
+    got = fake_control_payloads(fake);
+    expected.clear();
+    expected.push_back(menu_command_payload(L"menu-root", L"node-0", L"command-0"));
+    for (std::size_t index = 3; index <= kOverflowClicks; ++index) {
+        expected.push_back(menu_command_payload(
+            L"menu-root", L"node-" + std::to_wstring(index),
+            L"command-" + std::to_wstring(index)));
+    }
+    check(got == expected,
+          "menuqueue: overflow drops the oldest pending clicks and preserves the newest");
+    check(deskfeed::payload::action_worker_stop(3000),
+          "menuqueue: worker retires after the overflow case");
+    deskfeed::log_close();
+    std::vector<unsigned char> log_bytes;
+    check(read_file(log_path, log_bytes), "menuqueue: overflow log can be read");
+    std::string const log_text(log_bytes.begin(), log_bytes.end());
+    check(log_text.find("menu command queue overflow") != std::string::npos,
+          "menuqueue: overflow writes an explicit log line");
+    ::DeleteFileW(log_path.c_str());
+
+    // 收尾有界：第一次发送卡住时 stop 先如实报未退休；发送返回后必须在条目之间看到退出
+    // 标志并立即退休，不能把队列里剩下的 4 条各等一遍发送超时。
+    reset_fake_control(fake);
+    fake.sleep_ms.store(400);
+    check(deskfeed::payload::action_worker_start(scope, error),
+          "menuqueue: worker starts for the stop case");
+    for (int index = 0; index < 5; ++index) {
+        deskfeed::payload::action_worker_post_menu_command(
+            L"menu-root", L"node-" + std::to_wstring(index),
+            L"command-" + std::to_wstring(index));
+    }
+    check(wait_for_fake_payloads(fake, 1, 3000),
+          "menuqueue: the first queued click is in flight before stop");
+    check(!deskfeed::payload::action_worker_stop(50),
+          "menuqueue: stop reports not retired while a send is still in flight");
+    check(deskfeed::payload::action_worker_stop(2000),
+          "menuqueue: stop retires after the in-flight send instead of waiting for every entry");
+    check(fake_control_payloads(fake).size() == 1,
+          "menuqueue: stop checks the quit flag between queued entries");
+
+    stop_fake_control(fake);
 }
 
 LRESULT CALLBACK pump_window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -2397,6 +2673,7 @@ int main(int argc, char** argv) {
         test_hook_sequence();
         test_reg_hook();
         test_retire_gates();
+        test_action_worker_menu_queue();
         test_status_abi();
         test_status_fail_closed();
         test_retire_glue();

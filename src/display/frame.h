@@ -23,7 +23,9 @@ namespace deskfeed {
 
 inline constexpr std::uint32_t kFrameMagic = 0x32464644;  // 'D','F','F','2'
 // v2：在读数之前增加“任务栏屏幕配置”一节（是否显式配置 + 启用的屏幕标识表）。
-// v3：在屏幕配置之后增加“生产端菜单”一节（每棵菜单的根 + 递归节点，含 √ / 置灰与指令）。
+// v3：在屏幕配置之后增加“生产端菜单”一节（每棵菜单的根 + 递归节点，含 √ / 置灰 / keepOpen 与指令）。
+// keepOpen 复用菜单节点 flags 里原先未使用的 bit2，因此线格式布局与版本号不变；新读端接受旧帧
+// （缺 bit2 视为 false），旧读端遇到 bit2 会按未知 flags 拒绝整帧。
 inline constexpr std::uint32_t kFrameVersion = 3;
 
 // 整体失败原因的长度上限（实现选择）。失败原因是主进程自己写的一行说明，
@@ -39,9 +41,9 @@ inline constexpr std::size_t kFrameScreensOverhead = 2 * sizeof(std::uint32_t);
 inline constexpr std::size_t kFrameScreensCapacity =
     kMaxTaskbarScreens * (kMaxTaskbarScreenIdBytes + sizeof(std::uint32_t)) +
     kFrameScreensOverhead;
-// 生产端菜单的线上开销（v3）。菜单根没有 √/置灰与指令，只有 id / label / 子项数；节点另有
-// flags 与指令长度字段。上界按协议容量算；菜单根既算进“根”的预算、也算进“节点”的预算
-// （协议里节点总数本来就含菜单根），所以这是一个偏松但绝不偏小的上界。
+// 生产端菜单的线上开销（v3）。菜单根没有 √/置灰/keepOpen 与指令，只有 id / label / 子项数；
+// 节点另有 flags 与指令长度字段。上界按协议容量算；菜单根既算进“根”的预算、也算进“节点”的
+// 预算（协议里节点总数本来就含菜单根），所以这是一个偏松但绝不偏小的上界。
 inline constexpr std::size_t kFrameMenuRootOverhead = 3 * sizeof(std::uint32_t);
 inline constexpr std::size_t kFrameMenuNodeOverhead = 5 * sizeof(std::uint32_t);
 inline constexpr std::size_t kFrameMenusCapacity =
@@ -78,8 +80,8 @@ struct Frame {
     bool screens_configured = false;
     std::vector<std::string> screens;
     // 生产端菜单（v3）。直接复用协议里的 `Menu` / `MenuNode`：节点形状（分组 or 叶子）、
-    // √ 与置灰都在那里定义，再造一套镜像类型只会多一处会走样的口径。菜单内容与指令文本
-    // 全部由生产端定义，这一层与负载都不解释。
+    // √、置灰与 keepOpen 都在那里定义，再造一套镜像类型只会多一处会走样的口径。菜单内容与
+    // 指令文本全部由生产端定义，这一层与负载都不解释。
     std::vector<Menu> menus;
     std::vector<FrameItem> items;
 };

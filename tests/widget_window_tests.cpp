@@ -1475,10 +1475,312 @@ void test_context_menu_stays_above_the_widget_through_the_topmost_guard() {
     }
 }
 
+// ---- 生产端菜单 keep_open：同一 TrackPopupMenu 会话跨激活与模态内刷新保活 ----------------------
+// 私有桌面上开真的 TrackPopupMenu：根+分组子菜单（两个 keep_open 叶子和一个普通叶子）。首次键盘激活
+// 回调一次且菜单不返回；模态内 apply 刷新勾选后，用命中项矩形的 WM_LBUTTONUP 走已安装 WH_MSGFILTER
+// 转交新指令。连按 ESC 到会话返回；另开一次菜单验证普通叶子关闭并转发。日志与 #32768 句柄证明同一会话。
+constexpr UINT_PTR kKeepOpenGateTimer = 12;
+constexpr unsigned kKeepOpenGateTickMs = 25;
+constexpr unsigned long long kKeepOpenInputGapMs = 80;
+constexpr UINT kStickyNavKeys[] = {VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN,
+                                   VK_DOWN, VK_RIGHT, VK_RIGHT};
+constexpr UINT kOrdinaryNavKeys[] = {VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN,
+                                     VK_DOWN, VK_RIGHT, VK_RIGHT, VK_DOWN, VK_DOWN};
+enum KeepOpenStep { kWaiteFirstMenu, kNavigate, kActivate, kWaiteFirstCallback, kWaiteUpdatedCallback,
+                    kWaiteEscapeClosed, kWaiteSecondOpen, kWaiteSecondMenu, kWaiteOrdinaryClosed, kDone };
+struct KeepOpenGateState {
+    HWND widget = nullptr, menu = nullptr;
+    Recorder* recorder = nullptr; deskfeed::widget::WidgetWindow* window = nullptr;
+    int step = kWaiteFirstMenu, nav_index = 0, nav_count = 0, after_activate = kDone;
+    UINT nav_keys[12]{}; unsigned long long deadline = 0, next_input_at = 0, second_open_at = 0;
+    bool widget_created = false, failed = false, timed_out = false, first_menu_opened = false;
+    bool initial_tree_ok = false, first_callback_exact = false, stayed_open_after_first = false;
+    bool refreshed_check_ok = false, stayed_open_after_refresh = false, updated_callback_exact = false;
+    bool stayed_open_after_second = false, mouse_filter_hit = false, escape_closed = false;
+    bool escape_no_extra_callback = false;
+    bool second_menu_opened = false, ordinary_callback_exact = false, ordinary_closed = false;
+    int quit_calls = 0, hidden_saves = 0;
+};
+KeepOpenGateState* g_keep_open_gate = nullptr;
+deskfeed::Frame keep_open_menu_frame(bool refreshed) {
+    deskfeed::Frame frame = content_frame(2);
+    deskfeed::MenuNode group{"sticky-group", "Sticky group", "", false, true, {}, false};
+    group.children = {
+        deskfeed::MenuNode{"sticky-a", "Sticky A", refreshed ? "Keep A updated" : "Keep A",
+                           refreshed, true, {}, true},
+        deskfeed::MenuNode{"sticky-b", "Sticky B", "Keep B", true, true, {}, true},
+        deskfeed::MenuNode{"ordinary", "Ordinary", "Close ordinary", false, true, {}, false}};
+    frame.menus.push_back(deskfeed::Menu{"sticky-menu", "Sticky menu", {std::move(group)}});
+    return frame;
+}
+bool keep_open_is_popup(HWND window) {
+    wchar_t name[16]{};
+    return window != nullptr && ::IsWindow(window) &&
+           ::GetClassNameW(window, name, 16) != 0 && ::wcscmp(name, L"#32768") == 0;
+}
+HMENU keep_open_live_menu(HWND window) {
+    return keep_open_is_popup(window)
+               ? reinterpret_cast<HMENU>(::SendMessageW(window, MN_GETHMENU, 0, 0))
+               : nullptr;
+}
+// 固定位置：头部 6 项 + 分隔线，生产端根在第 7 位；根下分组第 0 位；分组下 A/B/Ordinary 为 0/1/2。
+bool keep_open_tree_state(HMENU root, bool a_checked, bool b_checked, bool ordinary_checked) {
+    HMENU top = root != nullptr && ::GetMenuItemCount(root) > 7 ? ::GetSubMenu(root, 7) : nullptr;
+    HMENU group = top != nullptr && ::GetMenuItemCount(top) > 0 ? ::GetSubMenu(top, 0) : nullptr;
+    wchar_t text[64]{};
+    auto is = [&](HMENU menu, int position, wchar_t const* expected) {
+        return ::GetMenuStringW(menu, position, text, 64, MF_BYPOSITION) > 0 &&
+               ::wcscmp(text, expected) == 0;
+    };
+    if (!group || ::GetMenuItemCount(group) < 3 || !is(root, 7, L"Sticky menu") ||
+        !is(top, 0, L"Sticky group") || !is(group, 0, L"Sticky A") ||
+        !is(group, 1, L"Sticky B") || !is(group, 2, L"Ordinary"))
+        return false;
+    UINT const a = ::GetMenuState(group, 0, MF_BYPOSITION);
+    UINT const b = ::GetMenuState(group, 1, MF_BYPOSITION);
+    UINT const o = ::GetMenuState(group, 2, MF_BYPOSITION);
+    return a != static_cast<UINT>(-1) && b != static_cast<UINT>(-1) &&
+           o != static_cast<UINT>(-1) && ((a & MF_CHECKED) != 0) == a_checked &&
+           ((b & MF_CHECKED) != 0) == b_checked && ((o & MF_CHECKED) != 0) == ordinary_checked;
+}
+bool keep_open_alive(KeepOpenGateState const* s) {
+    return keep_open_is_popup(s->menu) && ::IsWindowVisible(s->menu);
+}
+bool keep_open_post_key(KeepOpenGateState* s, UINT key, unsigned long long now) {
+    HWND target = ::GetCapture();
+    if (!keep_open_is_popup(target) || !::IsWindowVisible(target))
+        target = find_popup_menu_of_this_thread();
+    if (target == nullptr) return false;
+    UINT const scan = ::MapVirtualKeyW(key, MAPVK_VK_TO_VSC);
+    LPARAM lparam = 1 | (static_cast<LPARAM>(scan) << 16);
+    if (key == VK_LEFT || key == VK_RIGHT || key == VK_UP || key == VK_DOWN)
+        lparam |= static_cast<LPARAM>(1) << 24;
+    if (!::PostMessageW(target, WM_KEYDOWN, static_cast<WPARAM>(key), lparam)) return false;
+    s->next_input_at = now + kKeepOpenInputGapMs;
+    return true;
+}
+bool keep_open_callback_exact(Recorder const& r, int count, wchar_t const* node_id,
+                              wchar_t const* command) {
+    return r.menu_commands == count && r.menu_id == std::wstring(L"sticky-menu") &&
+           r.node_id == node_id && r.command == command;
+}
+void keep_open_finish(KeepOpenGateState* s) {
+    s->step = kDone; if (s->widget != nullptr) ::KillTimer(s->widget, kKeepOpenGateTimer);
+}
+void keep_open_fail(KeepOpenGateState* s) {
+    s->failed = true; keep_open_finish(s);
+    if (find_popup_menu_of_this_thread() != nullptr) ::EndMenu();
+}
+void keep_open_navigate(KeepOpenGateState* s, UINT const* keys, int count, int after,
+                        unsigned long long now) {
+    s->nav_count = count; s->nav_index = 0;
+    for (int i = 0; i < count; ++i) s->nav_keys[i] = keys[i];
+    s->after_activate = after;
+    s->step = kNavigate; s->next_input_at = now + 50; s->deadline = now + 6000;
+}
+void keep_open_tick(KeepOpenGateState* s) {
+    if (s->step == kDone) return;
+    unsigned long long const now = ::GetTickCount64();
+    if (now > s->deadline) { s->timed_out = true; keep_open_fail(s); return; }
+    Recorder* const rec = s->recorder;
+    auto fail_if = [&](bool condition) { if (condition) keep_open_fail(s); return condition; };
+    switch (s->step) {
+        case kWaiteFirstMenu: {
+            if (now < s->next_input_at) return;
+            HWND const menu = find_popup_menu_of_this_thread();
+            HMENU const root = keep_open_live_menu(menu);
+            if (root == nullptr || !::IsWindowVisible(menu)) return;
+            s->menu = menu; s->first_menu_opened = true;
+            s->initial_tree_ok = keep_open_tree_state(root, false, true, false);
+            keep_open_navigate(s, kStickyNavKeys, static_cast<int>(std::size(kStickyNavKeys)), kWaiteFirstCallback, now);
+            return;
+        }
+        case kNavigate: {
+            if (now < s->next_input_at || fail_if(!keep_open_alive(s))) return;
+            if (s->nav_index < s->nav_count) {
+                if (fail_if(!keep_open_post_key(s, s->nav_keys[s->nav_index], now))) return;
+                if (++s->nav_index == s->nav_count) s->next_input_at = now + 120;
+                return;
+            }
+            s->step = kActivate; s->next_input_at = now + 60; s->deadline = now + 6000; return;
+        }
+        case kActivate: {
+            if (now < s->next_input_at || fail_if(!keep_open_alive(s) || !keep_open_post_key(s, VK_RETURN, now))) return;
+            s->step = s->after_activate; s->next_input_at = now + 50; s->deadline = now + 6000;
+            return;
+        }
+        case kWaiteFirstCallback: {
+            if (rec->menu_commands < 1) { fail_if(!keep_open_alive(s)); return; }
+            s->first_callback_exact = keep_open_callback_exact(*rec, 1, L"sticky-a", L"Keep A");
+            s->stayed_open_after_first = keep_open_alive(s);
+            if (fail_if(!s->first_callback_exact || !s->stayed_open_after_first)) return;
+            s->window->apply(keep_open_menu_frame(true));
+            s->stayed_open_after_refresh = keep_open_alive(s);
+            HMENU const root = keep_open_live_menu(s->menu);
+            s->refreshed_check_ok = s->stayed_open_after_refresh && keep_open_tree_state(root, true, true, false);
+            if (fail_if(!s->stayed_open_after_refresh || !s->refreshed_check_ok)) return;
+            HMENU const group = root != nullptr ? ::GetSubMenu(::GetSubMenu(root, 7), 0) : nullptr;
+            RECT rect{}; MSG mouse{}; mouse.message = WM_LBUTTONUP; mouse.hwnd = s->menu;
+            if (group != nullptr && ::GetMenuItemRect(nullptr, group, 0, &rect)) {
+                mouse.pt = POINT{(rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2};
+                s->mouse_filter_hit = ::CallMsgFilterW(&mouse, MSGF_MENU) != FALSE;
+            }
+            if (fail_if(!s->mouse_filter_hit)) return;
+            s->step = kWaiteUpdatedCallback; s->deadline = now + 6000; return;
+        }
+        case kWaiteUpdatedCallback: {
+            if (rec->menu_commands < 2) { fail_if(!keep_open_alive(s)); return; }
+            s->updated_callback_exact = keep_open_callback_exact(*rec, 2, L"sticky-a", L"Keep A updated");
+            s->stayed_open_after_second = keep_open_alive(s);
+            if (fail_if(!s->updated_callback_exact || !s->stayed_open_after_second)) return;
+            if (fail_if(!keep_open_post_key(s, VK_ESCAPE, now))) return;
+            s->step = kWaiteEscapeClosed; s->deadline = now + 6000; return;
+        }
+        case kWaiteEscapeClosed: {
+            HWND const menu = find_popup_menu_of_this_thread();
+            if (keep_open_is_popup(menu) && ::IsWindowVisible(menu)) {
+                if (now >= s->next_input_at && fail_if(!keep_open_post_key(s, VK_ESCAPE, now))) return;
+                return;
+            }
+            s->escape_closed = true; s->escape_no_extra_callback = rec->menu_commands == 2;
+            s->menu = nullptr; s->second_open_at = now + 600;
+            s->step = kWaiteSecondOpen; s->deadline = now + 6000;
+            return;
+        }
+        case kWaiteSecondOpen: {
+            if (now < s->second_open_at) return;
+            if (fail_if(!::PostMessageW(s->widget, deskfeed::widget::kTrayIconMessage, 0, MAKELPARAM(WM_CONTEXTMENU, 1))))
+                return;
+            s->step = kWaiteSecondMenu; s->next_input_at = now + 50; s->deadline = now + 6000;
+            return;
+        }
+        case kWaiteSecondMenu: {
+            if (now < s->next_input_at) return;
+            HWND const menu = find_popup_menu_of_this_thread();
+            if (keep_open_live_menu(menu) == nullptr || !::IsWindowVisible(menu)) return;
+            s->menu = menu; s->second_menu_opened = true;
+            keep_open_navigate(s, kOrdinaryNavKeys, static_cast<int>(std::size(kOrdinaryNavKeys)), kWaiteOrdinaryClosed, now);
+            return;
+        }
+        case kWaiteOrdinaryClosed: {
+            bool const visible = keep_open_alive(s);
+            if (rec->menu_commands >= 3) {
+                s->ordinary_callback_exact = keep_open_callback_exact(*rec, 3, L"ordinary", L"Close ordinary");
+                if (fail_if(!s->ordinary_callback_exact) || visible) return;
+                s->ordinary_closed = true; keep_open_finish(s); return;
+            }
+            if (fail_if(!visible)) return;
+            return;
+        }
+        default: keep_open_fail(s); return;
+    }
+}
+
+VOID CALLBACK keep_open_timer_proc(HWND, UINT, UINT_PTR, DWORD) {
+    if (g_keep_open_gate != nullptr) keep_open_tick(g_keep_open_gate);
+}
+DWORD WINAPI keep_open_gate_thread(void* param) {
+    auto* const s = static_cast<KeepOpenGateState*>(param);
+    HDESK const original = ::GetThreadDesktop(::GetCurrentThreadId());
+    HDESK const desktop = ::CreateDesktopW(L"DeskFeedWidgetKeepOpenDesk", nullptr, nullptr, 0,
+                                           GENERIC_ALL, nullptr);
+    if (desktop == nullptr || !::SetThreadDesktop(desktop)) {
+        if (desktop != nullptr) ::CloseDesktop(desktop);
+        return 1;
+    }
+    Recorder recorder; deskfeed::widget::WidgetWindow window;
+    s->recorder = &recorder; s->window = &window;
+    POINT cursor{}; ::GetCursorPos(&cursor);
+    deskfeed::widget::WindowPreferences preferences;
+    preferences.anchor_known = true; preferences.anchor = POINT{cursor.x + 200, cursor.y + 100};
+    preferences.topmost = false; preferences.hidden = false;
+    std::wstring error;
+    s->widget_created = create_for_menu_gate(window, recorder, preferences, error);
+    if (s->widget_created) {
+        window.apply(keep_open_menu_frame(false)); s->widget = window.handle();
+        if (s->widget != nullptr) {
+            unsigned long long const start = ::GetTickCount64(); s->deadline = start + 6000;
+            ::SetTimer(s->widget, kKeepOpenGateTimer, kKeepOpenGateTickMs, &keep_open_timer_proc);
+            ::PostMessageW(s->widget, deskfeed::widget::kTrayIconMessage, 0,
+                           MAKELPARAM(WM_CONTEXTMENU, 1));
+            unsigned long long const deadline = start + 15000;
+            while (::GetTickCount64() < deadline && s->step != kDone) pump_for(5);
+            if (s->step != kDone) { s->timed_out = true; s->failed = true; ::EndMenu(); }
+            unsigned long long const close_deadline = ::GetTickCount64() + 1500;
+            while (::GetTickCount64() < close_deadline &&
+                   find_popup_menu_of_this_thread() != nullptr)
+                pump_for(5);
+            ::KillTimer(s->widget, kKeepOpenGateTimer);
+        }
+    }
+    window.destroy(); s->quit_calls = recorder.quit; s->hidden_saves = recorder.hidden_saves;
+    ::SetThreadDesktop(original); ::CloseDesktop(desktop);
+    return 0;
+}
+
+void test_producer_keep_open_menu_keeps_one_session_and_refreshes() {
+    std::wstring const log_path = menu_gate_log_path();
+    check(deskfeed::log_open(log_path, false), "the keep-open gate captures the production log");
+    KeepOpenGateState state;
+    g_keep_open_gate = &state;
+    HANDLE const thread = ::CreateThread(nullptr, 0, &keep_open_gate_thread, &state, 0, nullptr);
+    bool joined = false;
+    if (thread != nullptr) {
+        joined = ::WaitForSingleObject(thread, 35000) == WAIT_OBJECT_0;
+        if (joined) ::CloseHandle(thread);
+    }
+    g_keep_open_gate = nullptr;
+    check(thread != nullptr && joined, "the keep-open gate desktop thread ran and joined");
+    if (!joined) { std::printf("FAIL the keep-open menu gate thread did not exit\n"); std::fflush(stdout); ::ExitProcess(1); }
+    check(state.widget_created && state.first_menu_opened && state.initial_tree_ok,
+          "the real menu opened with the expected root+submenu checkmarks");
+    check(state.first_callback_exact && state.stayed_open_after_first,
+          "the keep_open leaf forwards its exact command once and leaves the menu open");
+    check(state.refreshed_check_ok && state.stayed_open_after_refresh,
+          "apply() while modal updates the live checkmark and keeps the same menu open");
+    check(state.mouse_filter_hit && state.updated_callback_exact &&
+              state.stayed_open_after_second,
+          "mouse filter hit-testing forwards the refreshed command once and keeps the menu open");
+    check(state.escape_closed && state.escape_no_extra_callback,
+          "ESC closes the menu through the user path without another callback");
+    check(state.second_menu_opened && state.ordinary_callback_exact && state.ordinary_closed,
+          "an ordinary leaf closes the menu and forwards its exact command exactly once");
+    check(state.quit_calls == 0 && state.hidden_saves == 0 && !state.failed && !state.timed_out,
+          "neither menu path quits or hides the widget and the gate completes without timeout");
+
+    deskfeed::log_close();
+    std::string const text = read_file_bytes(log_path);
+    auto find = [&](char const* needle, std::size_t from) {
+        return from == std::string::npos ? from : text.find(needle, from);
+    };
+    std::size_t const open1 = find("widget: context menu texts:", 0);
+    std::size_t const close1 = find("widget: context menu closed:", open1);
+    std::size_t const open2 = find("widget: context menu texts:", close1);
+    std::size_t const close2 = find("widget: context menu closed:", open2);
+    check(open1 < close1 && close1 < open2 && open2 < close2 &&
+              find("widget: context menu texts:", close2 + 1) == std::string::npos &&
+              find("widget: context menu closed:", close2 + 1) == std::string::npos,
+          "the production log shows exactly two ordered menu sessions");
+    check(text.find("widget: WM_COMMAND") == std::string::npos,
+          "native menu activation is never bypassed with WM_COMMAND");
+    std::string const cancel_line = "widget: context menu closed: command=0";
+    std::string const ordinary_line =
+        "widget: context menu closed: command=" + std::to_string(kCmdProducerBase + 2);
+    check(close1 != std::string::npos && text.compare(close1, cancel_line.size(), cancel_line) == 0 &&
+              close2 != std::string::npos &&
+              text.compare(close2, ordinary_line.size(), ordinary_line) == 0,
+          "the log records ESC returning command=0 and the ordinary leaf returning its real command");
+    ::DeleteFileW(log_path.c_str());
+    std::wstring directory = log_path;
+    std::wstring::size_type const slash = directory.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) ::RemoveDirectoryW(directory.substr(0, slash).c_str());
+}
+
 }  // namespace
 
 int main() {
     test_context_menu_stays_above_the_widget_through_the_topmost_guard();
+    test_producer_keep_open_menu_keeps_one_session_and_refreshes();
     test_create_is_hidden_and_tooltips_are_configured();
     test_menu_toggles_callbacks_rollback_and_refresh();
     test_show_request_leaves_disk_alone_while_force_hidden();

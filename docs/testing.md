@@ -149,12 +149,13 @@ mutex/event/mapping）。这条**绝对**断言是环境依赖的错误：Debug 
 {"accept":true,"kind":"none","message":"","bodyBytes":210,"version":1,"expiresAtMs":1791825470141,
  "items":[{"id":"cpu","label":"CPU","value":"54℃","state":"ok","detail":"最近一次采样结果"}],
  "menus":[{"id":"gpt","label":"切换 GPT 账号","children":[{"id":"acc-1","label":"主号",
-   "command":"Switch acc-1","checked":true,"enabled":true,"children":[]}]}]}
+   "command":"Switch acc-1","checked":true,"enabled":true,"keepOpen":true,"children":[]}]}]}
 ```
 
 `menus` 是生产端菜单的**整棵树**原样搬运（`id` / `label` / `command` / `checked` / `enabled` /
-`children`）；没有菜单与拒绝路径都是空数组。检查器不解释菜单语义，只让你离线看清生产端到底下发了
-什么（`tests/tests.cpp` 的 `check_report_json_carries_the_producer_menu_tree` 钉住这一点）。
+`keepOpen` / `children`）；没有菜单与拒绝路径都是空数组。检查器不解释菜单语义，只让你离线看清
+生产端到底下发了什么（`tests/tests.cpp` 的 `check_report_json_carries_the_producer_menu_tree`
+钉住这一点）。
 人读模式另打一行 `menus: <根数> root(s), <节点数> node(s)` 与每个根的 id/label。
 
 `kind` 是校验原因（`too-large` / `encoding` / `parse` / `root` / `version` / `items` / `item-shape` /

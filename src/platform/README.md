@@ -6,6 +6,7 @@
 | --- | --- |
 | `log.h` / `log.cpp` | UTF-8 日志文件，逐行刷盘，可镜像到标准错误；`%LOCALAPPDATA%\DeskFeed` 下的默认路径。 |
 | `win32_util.h` / `win32_util.cpp` | 错误码/HRESULT 文本、窗口描述、窗口查找、模块路径、路径拼接等小帮手。 |
+| `producer_menu.h` / `producer_menu.cpp` | 两个显示面共享的生产端原生菜单；在所属线程拦截保持打开的叶子激活，按新快照就地更新已展示叶子的状态与命令。 |
 | `paths.h` / `paths.cpp` | 设置/日志/运行目录、实例名（`--scope` 白名单、用户 SID 短哈希）、整文件读写、目录创建。 |
 | `shell_open.h` / `shell_open.cpp` | 「打开日志」的逐级退让：系统默认程序 → 系统记事本 → 日志所在目录；`ShellExecute` 可注入替身，离线用例不去真的起程序。 |
 | `screens.h` / `screens.cpp` | 显示器与任务栏窗口枚举：稳定的显示器接口路径、屏幕标签、主屏判定，以及窗口/矩形到屏幕标识的映射。主进程菜单与负载多屏落点共用这一份。 |
